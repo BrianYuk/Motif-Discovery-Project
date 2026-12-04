@@ -2,6 +2,8 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.special import logsumexp
 
+from .background import prepare
+
 DEFAULT_PSEUDOCOUNT = 0.25  # per base, so one pseudo-site per column
 
 
@@ -11,10 +13,14 @@ def windows(X: np.ndarray, width: int) -> np.ndarray:
 
 
 def log_ratio_scores(win: np.ndarray, log_pwm: np.ndarray, log_bg: np.ndarray) -> np.ndarray:
-    # log R_n(a) = sum_j log(theta[x, j] / q[x]) for every window -> (N, m)
+    # log R_n(a) = log P(window | motif) - log P(window | background) -> (N, M).
+    # log_bg is either 4 per-base log probabilities (independent background) or
+    # the (N, M) background log-probability of every window (Markov background).
     width = win.shape[-1]
-    log_odds = log_pwm - log_bg[:, None]              # 4 x W
-    return log_odds[win, np.arange(width)].sum(axis=-1)
+    if log_bg.ndim == 1:
+        log_odds = log_pwm - log_bg[:, None]          # 4 x W
+        return log_odds[win, np.arange(width)].sum(axis=-1)
+    return log_pwm[win, np.arange(width)].sum(axis=-1) - log_bg
 
 
 def e_step(S: np.ndarray, gamma: float):
@@ -60,10 +66,9 @@ def screen_starts(win, rng, log_bg, n_candidates, gamma0):
     return best_pwm
 
 
-def em_single(X, width, rng, background, pseudocount=DEFAULT_PSEUDOCOUNT,
+def em_single(prep, rng, pseudocount=DEFAULT_PSEUDOCOUNT,
               max_iter=500, tol=1e-6, gamma0=0.5, zoops=True, n_candidates=1):
-    win = windows(X, width)
-    log_bg = np.log(np.asarray(background, dtype=float))
+    win, log_bg = prep.win, prep.bgw
     gamma = gamma0 if zoops else 1.0 - 1e-9
     if n_candidates > 1:
         pwm = screen_starts(win, rng, log_bg, n_candidates, gamma)
@@ -98,11 +103,10 @@ def shift_pwm(pwm: np.ndarray, s: int) -> np.ndarray:
     return out
 
 
-def em_from(X, width, pwm, gamma, background, pseudocount=DEFAULT_PSEUDOCOUNT,
+def em_from(prep, pwm, gamma, pseudocount=DEFAULT_PSEUDOCOUNT,
             max_iter=500, tol=1e-6, zoops=True, **_):
     # EM started from a given matrix (used for phase-shift trials).
-    win = windows(X, width)
-    log_bg = np.log(np.asarray(background, dtype=float))
+    win, log_bg = prep.win, prep.bgw
     prev, n_iter = -np.inf, 0
     for n_iter in range(1, max_iter + 1):
         z, loglik = e_step(log_ratio_scores(win, np.log(pwm), log_bg), gamma)
@@ -116,39 +120,52 @@ def em_from(X, width, pwm, gamma, background, pseudocount=DEFAULT_PSEUDOCOUNT,
     return {"pwm": pwm, "gamma": gamma, "z": z, "loglik": loglik, "n_iter": n_iter}
 
 
-def phase_shift_search(X, width, res, background, max_shift, trial_iter=20, **kwargs):
+def phase_shift_search(prep, res, max_shift, trial_iter=20, **kwargs):
     best_trial = None
     for s in range(-max_shift, max_shift + 1):
         if s == 0:
             continue
-        trial = em_from(X, width, shift_pwm(res["pwm"], s), res["gamma"], background,
+        trial = em_from(prep, shift_pwm(res["pwm"], s), res["gamma"],
                         **{**kwargs, "max_iter": trial_iter})
         if best_trial is None or trial["loglik"] > best_trial["loglik"]:
             best_trial = trial
     if best_trial is not None and best_trial["loglik"] > res["loglik"]:
-        final = em_from(X, width, best_trial["pwm"], best_trial["gamma"], background, **kwargs)
+        final = em_from(prep, best_trial["pwm"], best_trial["gamma"], **kwargs)
         if final["loglik"] > res["loglik"]:
             final["n_iter"] += res["n_iter"]
             return final
     return res
 
 
-def find_motif_em(X, width, seed=0, n_starts=1, background=(0.25,) * 4,
+def find_motif_em(X, width, seed=0, n_starts=1, background=(0.25,) * 4, both_strands=False,
                   site_threshold=0.5, max_shift=None, **kwargs) -> dict:
     # Run EM from `n_starts` starts and keep the highest likelihood. With n_candidates > 1, each start is the best of that many screened starting words.
+    # background: 4 probabilities, "order0" or "order1" (estimated from X); both_strands: also consider reverse-complement sites.
     rng = np.random.default_rng(seed)
+    prep = prepare(X, width, background, both_strands)
     if max_shift is None:
         max_shift = width // 2
     best = None
     for _ in range(n_starts):
-        res = em_single(X, width, rng, background, **kwargs)
+        res = em_single(prep, rng, **kwargs)
         if max_shift:
-            res = phase_shift_search(X, width, res, background, max_shift,
+            res = phase_shift_search(prep, res, max_shift,
                                      **{k: v for k, v in kwargs.items() if k != "n_candidates"})
         if best is None or res["loglik"] > best["loglik"]:
             best = res
     z = best["z"]
-    a_hat = z.argmax(axis=1)
-    sites = [int(a) if z[n, a] > site_threshold else None for n, a in enumerate(a_hat)]
+    m = prep.m
+    if prep.both_strands:
+        # The same location can be read on either strand (window k of the reverse
+        # complement starts at forward position m-1-k). Add the two strands'
+        # posteriors per location, so a palindromic site is not split in half.
+        z_rc = z[:, m:][:, ::-1]
+        z_loc = z[:, :m] + z_rc
+    else:
+        z_rc, z_loc = None, z
+    p_hat = z_loc.argmax(axis=1)
+    sites = [int(p) if z_loc[n, p] > site_threshold else None for n, p in enumerate(p_hat)]
+    strands = [None if s is None else ("-" if z_rc is not None and z_rc[n, s] > z[n, s] else "+")
+               for n, s in enumerate(sites)]
     return {"pwm": best["pwm"], "sites": sites, "score": best["loglik"],
-            "extra": {"gamma": best["gamma"], "n_iter": best["n_iter"]}}
+            "extra": {"gamma": best["gamma"], "n_iter": best["n_iter"], "strands": strands}}

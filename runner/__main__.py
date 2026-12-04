@@ -10,7 +10,7 @@ import argparse
 import json
 import sys
 
-from .grid import PRESETS, preset_jobs
+from .grid import ALL_PRESETS, preset_jobs
 
 
 def _lease_args(parser):
@@ -30,7 +30,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("coordinator", help="hand out a grid of jobs and collect results")
-    c.add_argument("--grid", choices=sorted(PRESETS), default="tiny")
+    c.add_argument("--grid", choices=ALL_PRESETS, default="tiny")
     c.add_argument("--results", required=True)
     c.add_argument("--host", default="0.0.0.0")
     c.add_argument("--port", type=int, default=5555)
@@ -44,7 +44,7 @@ def main(argv=None):
                    help="seconds to keep retrying if the coordinator goes away (0 = exit; default %(default)s)")
 
     l = sub.add_parser("local", help="coordinator plus N worker processes on this machine")
-    l.add_argument("--grid", choices=sorted(PRESETS), default="tiny")
+    l.add_argument("--grid", choices=ALL_PRESETS, default="tiny")
     l.add_argument("--results", required=True)
     l.add_argument("--workers", type=int, default=2)
     _lease_args(l)
