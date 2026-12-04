@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import socketserver
 import threading
 import time
@@ -7,6 +8,8 @@ from collections import deque
 from pathlib import Path
 
 from . import protocol as P
+from . import wal as W
+from .scheduling import load_model, order_jobs
 
 DEFAULT_HEARTBEAT_S = 2.0
 DEFAULT_MISSED_LIMIT = 3
@@ -16,17 +19,33 @@ DEFAULT_MAX_ATTEMPTS = 3
 class Coordinator:
     def __init__(self, jobs, results_dir, host="127.0.0.1", port=0, log=print,
                  heartbeat_s=DEFAULT_HEARTBEAT_S, missed_limit=DEFAULT_MISSED_LIMIT,
-                 max_attempts=DEFAULT_MAX_ATTEMPTS):
+                 max_attempts=DEFAULT_MAX_ATTEMPTS, schedule="fifo", runtime_model=None,
+                 use_wal=True, fsync=True):
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self.failed_dir = self.results_dir / "failed"
         self.jobs = {j["job_id"]: j for j in jobs}
-        done = {p.stem for p in self.results_dir.glob("*.json")}
-        self.pending = deque(j["job_id"] for j in jobs if j["job_id"] not in done)
+        done = {p.stem for p in self.results_dir.glob("*.json")} & set(self.jobs)
+
+        # Recovery: replay the write-ahead log left by an earlier coordinator, if any.
+        wal_path = self.results_dir / "coordinator.wal"
+        state = W.replay(wal_path) if use_wal else W.replay(wal_path.with_suffix(".none"))
+        self.attempts = {j: n for j, n in state["attempts"].items() if j in self.jobs}
+        self.failed = {j for j in state["failed"] if j in self.jobs} - done
+        in_flight = [j for j in state["in_flight"] if j in self.jobs and j not in done]
+        self.recovered = {"log_records": state["records"], "earlier_starts": state["starts"],
+                          "done": len(done), "failed": len(self.failed), "in_flight": len(in_flight)}
+
+        self.schedule = schedule
+        model = runtime_model if runtime_model is not None else (load_model() if schedule == "lpt" else None)
+        waiting = [j for j in self.jobs if j not in done and j not in self.failed and j not in in_flight]
+        # Jobs that were running when the last coordinator stopped go first: their
+        # workers may be gone, and they were next in line anyway.
+        self.pending = deque(in_flight + order_jobs(waiting, self.jobs, schedule, model))
         self.assigned = {}        # job_id -> {"worker": name, "last": monotonic time of last heartbeat}
-        self.attempts = {}        # job_id -> number of times it was assigned
-        self.done = set(done) & set(self.jobs)
-        self.failed = set()
+        self.done = set(done)
+        self.wal = W.WriteAheadLog(wal_path, fsync=fsync) if use_wal else None
+        self._wal(W.START, jobs=len(self.jobs), pending=len(self.pending), **self.recovered)
         self.duplicates = 0
         self.requeues = 0
         self.heartbeat_s = heartbeat_s
@@ -40,9 +59,17 @@ class Coordinator:
 
         coord = self
 
+        self._connections = set()
+
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                coord._serve(self.rfile, self.wfile)
+                with coord.lock:
+                    coord._connections.add(self.connection)
+                try:
+                    coord._serve(self.rfile, self.wfile)
+                finally:
+                    with coord.lock:
+                        coord._connections.discard(self.connection)
 
         class Server(socketserver.ThreadingTCPServer):
             allow_reuse_address = True
@@ -73,8 +100,10 @@ class Coordinator:
         with self.lock:
             if self.pending:
                 job_id = self.pending.popleft()
+                attempt = self.attempts.get(job_id, 0) + 1
+                self._wal(W.ASSIGN, job_id=job_id, worker=worker, attempt=attempt)   # log first, then act
                 self.assigned[job_id] = {"worker": worker, "last": time.monotonic()}
-                self.attempts[job_id] = self.attempts.get(job_id, 0) + 1
+                self.attempts[job_id] = attempt
                 return {"type": P.ASSIGN, "job": self.jobs[job_id], "heartbeat_s": self.heartbeat_s}
             if self.assigned:
                 return {"type": P.WAIT, "seconds": min(0.5, self.heartbeat_s)}
@@ -106,11 +135,16 @@ class Coordinator:
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(result, indent=1))
             os.replace(tmp, path)              # atomic: never a half-written result file
+            self._wal(W.DONE, job_id=job_id)
             self.done.add(job_id)
             self._check_finished()
             n_done, n_all = len(self.done), len(self.jobs)
         self.log(f"[coordinator] {job_id} stored ({n_done}/{n_all})")
         return True
+
+    def _wal(self, kind, **fields):
+        if self.wal is not None:
+            self.wal.append(kind, **fields)
 
     def _check_finished(self):
         if not self.pending and not self.assigned:
@@ -127,6 +161,7 @@ class Coordinator:
             for job_id in expired:
                 worker = self.assigned.pop(job_id)["worker"]
                 if self.attempts.get(job_id, 0) >= self.max_attempts:
+                    self._wal(W.FAIL, job_id=job_id, worker=worker)
                     self.failed.add(job_id)
                     self.failed_dir.mkdir(exist_ok=True)
                     record = {"job_id": job_id, "attempts": self.attempts[job_id],
@@ -134,6 +169,7 @@ class Coordinator:
                     (self.failed_dir / f"{job_id}.json").write_text(json.dumps(record, indent=1))
                     actions.append((job_id, "failed"))
                 else:
+                    self._wal(W.REQUEUE, job_id=job_id, worker=worker)
                     self.pending.appendleft(job_id)
                     self.requeues += 1
                     actions.append((job_id, "requeued"))
@@ -149,6 +185,7 @@ class Coordinator:
 
     # Lifecycle
     def start(self):
+        self._started = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         threading.Thread(target=self._monitor, daemon=True).start()
         return self
@@ -160,5 +197,24 @@ class Coordinator:
 
     def stop(self):
         self._stopping.set()
-        self.server.shutdown()
+        if getattr(self, "_started", False):
+            self.server.shutdown()        # blocks forever if serve_forever never ran
         self.server.server_close()
+        if self.wal is not None:
+            self.wal.close()
+
+    def crash(self):
+        """Stop abruptly, as if the process died: close the socket and drop all
+        in-memory state without logging anything. Used by the recovery tests."""
+        self._stopping.set()
+        if getattr(self, "_started", False):
+            self.server.shutdown()        # blocks forever if serve_forever never ran
+        self.server.server_close()
+        for conn in list(self._connections):
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+                conn.close()
+            except OSError:
+                pass
+        if self.wal is not None:
+            self.wal.close()

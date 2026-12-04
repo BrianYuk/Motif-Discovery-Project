@@ -6,9 +6,10 @@ from .grid import preset_jobs
 from .worker import worker_process
 
 
-def start_workers(host, port, n_workers, prefix="w"):
+def start_workers(host, port, n_workers, prefix="w", reconnect_s=0.0):
     ctx = mp.get_context("spawn")
-    procs = {f"{prefix}{i + 1}": ctx.Process(target=worker_process, args=(host, port, f"{prefix}{i + 1}"))
+    procs = {f"{prefix}{i + 1}": ctx.Process(target=worker_process,
+                                             args=(host, port, f"{prefix}{i + 1}", reconnect_s))
              for i in range(n_workers)}
     for p in procs.values():
         p.start()
@@ -16,12 +17,14 @@ def start_workers(host, port, n_workers, prefix="w"):
 
 
 def run_local(grid, results, n_workers, log=print, jobs=None, heartbeat_s=DEFAULT_HEARTBEAT_S,
-              missed_limit=DEFAULT_MISSED_LIMIT, max_attempts=DEFAULT_MAX_ATTEMPTS, on_tick=None):
+              missed_limit=DEFAULT_MISSED_LIMIT, max_attempts=DEFAULT_MAX_ATTEMPTS, on_tick=None,
+              schedule="fifo", runtime_model=None):
     """Run a grid with n_workers local processes. `on_tick(coord, procs)` is called
     about twice a second while the grid runs (the failure tests use it to kill a worker)."""
     coord = Coordinator(jobs if jobs is not None else preset_jobs(grid), results, "127.0.0.1", 0,
                         log=log, heartbeat_s=heartbeat_s, missed_limit=missed_limit,
-                        max_attempts=max_attempts).start()
+                        max_attempts=max_attempts, schedule=schedule,
+                        runtime_model=runtime_model).start()
     host, port = coord.address
     t0 = time.perf_counter()
     procs = start_workers(host, port, n_workers)
@@ -40,7 +43,7 @@ def run_local(grid, results, n_workers, log=print, jobs=None, heartbeat_s=DEFAUL
         p.join()
     coord.stop()
     elapsed = time.perf_counter() - t0
-    log(f"{len(coord.done)} jobs done with {n_workers} worker(s) in {elapsed:.1f}s; "
+    log(f"{len(coord.done)} jobs done with {n_workers} worker(s), {schedule.upper()} order, in {elapsed:.1f}s; "
         f"requeued: {coord.requeues}; failed: {len(coord.failed)}; duplicates discarded: {coord.duplicates}")
     return {"elapsed_s": elapsed, "done": len(coord.done), "duplicates": coord.duplicates,
             "requeues": coord.requeues, "failed": sorted(coord.failed)}
