@@ -7,21 +7,19 @@ Brian Yuktipada (2802523004) · Jerico Tjan (2802521112)
 This repository holds the benchmark (`motifbench/`) and the distributed job runner
 (`runner/`) described in the three proposals. Everything is Python.
 
-## Status: sessions 7 to 9
+## Status: session 10
 
-| Timeline item | Planned | Status |
-| --- | --- | --- |
-| Generator and metrics | S7 to S8 | Done: planted-motif generator, information content, Tomtom-style similarity, site precision/recall/F1 (raw and offset-aligned) |
-| EM and Gibbs in Python | S7 to S9 | Done: ZOOPS EM with start screening and phase shifts; ZOOPS Gibbs site sampler with phase shifts, 4.7x faster in S9 with identical results |
-| CNN motif model | S8 to S10 | First version: one conv layer, max-pool, trained against dinucleotide shuffles; best filter turned into a PWM. Tuning on the pilot grid is S9 to S10 |
-| Distributed job runner | S8 to S10 | S8: JSON over TCP, FIFO dispatch, results keyed by job ID (duplicates discarded), skip finished jobs on restart, seeds derived from job IDs. S9: heartbeats, leases, requeueing and a retry limit. Write-ahead log and LPT are S10 |
+Session 10 answered the methodology review (see `docs/review_response.md`) and finished the runner.
 
-Checks run so far (2-core cloud machine):
-
-- 24 automated tests pass (`pytest`), including recovery of a strong motif by EM, Gibbs sampling and the CNN, determinism of each method given its seed, and the failure tests below. The failure and runner tests passed 5 runs in a row.
-- `scripts/check_determinism.py`: 12 jobs (all three methods) on 1 worker and on 2 workers give byte-identical result hashes; 29.2 s on 1 worker against 18.7 s on 2.
-- Timing of one job at 2,000 sequences (half with a site, NFE2): EM about 25 to 55 s, Gibbs sampling 22.8 s (107 s before the S9 speed-up), CNN about 6 s. With 3 restarts per method the full grid is now roughly 5 CPU-hours, so well under an hour on 8 workers. These are single runs, to be replaced by the pilot grid.
-- Failure tests (`tests/test_failures.py`): a worker process killed in the middle of a job has its job requeued, and the results match a one-worker run exactly; a hung worker that stops sending heartbeats loses its job, and the second result for that job is discarded; a job that crashes every worker that takes it is recorded in `failed/` after the retry limit, and the grid still finishes.
+| Timeline item | Status |
+| --- | --- |
+| Generator and metrics | Done. **New in S10:** a second, "realistic" generator that breaks EM's model (Markov background, both strands, 1-3 sites per carrier); a very-low-information level (8 bits); site metrics for several sites per sequence |
+| EM and Gibbs | Done. **New in S10:** both strands; an order-1 background estimated from the input (the information the CNN's shuffles carry); strand posteriors added per location so palindromic sites are not split |
+| CNN | **New in S10:** both strands; filters wider than the motif, trimmed back at readout; a merged-filter readout next to the single-filter one; fixed-epoch training as an alternative to early stopping; site calls calibrated on the shuffled negatives |
+| Tuning | **New in S10:** equal budget, 8 configurations per method, on 32 tuning datasets with their own seeds; chosen settings in `data/tuned_settings.json` |
+| Runner | Done. **New in S10:** write-ahead log (a restarted coordinator resumes where it stopped), LPT scheduling from the pilot run times, workers that reconnect |
+| Real data (ENCODE) | Scripts ready: `scripts/fetch_encode.py` (download, run on a laptop) and the `encode` grid (900 jobs) |
+| Statistics and DS experiments | Scripts ready: `scripts/analyze.py`, `scripts/ds_experiments.py` |
 
 ## Setup
 
@@ -119,9 +117,61 @@ tests/        pytest suite; reference_gibbs.py is the pre-S9 Gibbs sampler, kept
 | 7 to 8 | Generator, metrics, EM, Gibbs, CNN, basic runner | |
 | 9 | Heartbeats, leases, retries; Gibbs speed-up | Results table and figures (`collect_results.py`, `plots.py`, demo logos) |
 
-## Next (session 10)
+## Sessions 11 and 12: what to run
 
-- Runner: write-ahead log and coordinator recovery; LPT scheduling using the pilot timings.
-- Run the pilot grid on both laptops (Jerico's laptop as a worker); tune the CNN and EM settings on pilot datasets only.
-- Milestone presentation: generator, both classical methods, a partly trained CNN, and the runner surviving a killed worker on two machines.
-- Later: both strands for the real ChIP-seq data (synthetic sites are forward-strand only).
+Everything below is deterministic: a job gives the same result on any machine and any
+number of workers, and a grid that is stopped can be restarted with the same command.
+
+**1. Main grid (both laptops, about 14 CPU-hours, so about 2 hours on two 4-core laptops).**
+Use LPT so the long N = 2,000 jobs start first.
+
+```bash
+# Laptop A: coordinator plus workers
+python -m runner coordinator --grid main --results results/main --port 5555 --schedule lpt
+python -m runner workers -n 4 --host 127.0.0.1 --port 5555      # second terminal; -n = cores
+# Laptop B (same Wi-Fi; laptop A's IP from ipconfig)
+python -m runner workers -n 4 --host <laptop A IP> --port 5555
+```
+
+On Windows, allow Python through the firewall when it asks (private networks), or laptop B
+cannot connect. If laptop A crashes or is closed, start the same coordinator command again: it replays
+`results/main/coordinator.wal`, and the workers reconnect within a minute.
+
+**2. Real data (Jerico).** On a laptop with internet:
+
+```bash
+python scripts/fetch_encode.py              # about 15 minutes; writes data/encode/*.json
+git add data/encode && git commit -m "Add ENCODE peak sequences" && git push
+python -m runner local --grid encode --workers 4 --results results/encode --schedule lpt
+```
+
+**3. Distributed-systems experiments (each laptop, about 20 minutes).**
+
+```bash
+python -m pip install "dask[distributed]"
+python scripts/ds_experiments.py --out results/ds_<name>
+```
+
+Then one two-machine run of the `bench` grid (coordinator on A, two workers on each laptop) and
+note its wall time next to the one-laptop numbers.
+
+**4. Statistics.**
+
+```bash
+python scripts/analyze.py results/main --out analysis/main
+python scripts/analyze.py results/encode --out analysis/encode
+```
+
+Commit the result folders as zip files (`results/main.zip`, ...) rather than thousands of small files.
+
+## Who does what next
+
+| Session | Brian | Jerico |
+| --- | --- | --- |
+| 11 | Start the main grid (coordinator on his laptop); check the first results | `fetch_encode.py`; join the main grid as workers; update `collect_results.py` and `make_figures.py` for the new dataset names (see below) |
+| 12 | `analyze.py` on both grids; DS experiments on his laptop | ENCODE grid; DS experiments on his laptop; figures for the report |
+
+Jerico's update to `collect_results.py`: dataset IDs now start with the generator
+(`zoops_N500_f050_high_r00`, `realistic_...`), the strength can be `vlow`, and results carry
+`generator`, `strength`, `similarity_merged` (CNN) and `epochs`/`early_stopped` (CNN). Make the regex accept
+the optional generator prefix, keep those columns, and give `make_figures.py` one row of panels per generator.

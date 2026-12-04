@@ -7,6 +7,7 @@
   python -m runner compare results/a results/b
 """
 import argparse
+import os
 import json
 import sys
 
@@ -43,6 +44,12 @@ def main(argv=None):
     w.add_argument("--reconnect", type=float, default=60.0,
                    help="seconds to keep retrying if the coordinator goes away (0 = exit; default %(default)s)")
 
+    ws = sub.add_parser("workers", help="start N worker processes for a coordinator (one per core)")
+    ws.add_argument("-n", type=int, default=os.cpu_count(), help="number of workers (default: cores)")
+    ws.add_argument("--host", default="127.0.0.1")
+    ws.add_argument("--port", type=int, default=5555)
+    ws.add_argument("--reconnect", type=float, default=60.0)
+
     l = sub.add_parser("local", help="coordinator plus N worker processes on this machine")
     l.add_argument("--grid", choices=ALL_PRESETS, default="tiny")
     l.add_argument("--results", required=True)
@@ -74,6 +81,14 @@ def main(argv=None):
         from .worker import run_worker
         n = run_worker(args.host, args.port, name=args.name, reconnect_s=args.reconnect)
         print(f"worker finished {n} jobs")
+    elif args.cmd == "workers":
+        import socket
+        from .local import start_workers
+        procs = start_workers(args.host, args.port, args.n, prefix=f"{socket.gethostname()}-w",
+                              reconnect_s=args.reconnect)
+        print(f"started {len(procs)} workers for {args.host}:{args.port}")
+        for p in procs.values():
+            p.join()
     elif args.cmd == "local":
         from .local import run_local
         run_local(args.grid, args.results, args.workers, heartbeat_s=args.heartbeat,
