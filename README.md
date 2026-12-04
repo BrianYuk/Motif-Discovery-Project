@@ -18,7 +18,7 @@ Session 10 answered the methodology review (see `docs/review_response.md`) and f
 | CNN | **New in S10:** both strands; filters wider than the motif, trimmed back at readout; a merged-filter readout next to the single-filter one; fixed-epoch training as an alternative to early stopping; site calls calibrated on the shuffled negatives |
 | Tuning | **New in S10:** equal budget, 8 configurations per method, on 32 tuning datasets with their own seeds; chosen settings in `data/tuned_settings.json` |
 | Runner | Done. **New in S10:** write-ahead log (a restarted coordinator resumes where it stopped), LPT scheduling from the pilot run times, workers that reconnect |
-| Real data (ENCODE) | Scripts ready: `scripts/fetch_encode.py` (download, run on a laptop) and the `encode` grid (900 jobs) |
+| Real data (ENCODE) | Runner side ready (the `encode` grid, 900 jobs). Jerico writes the download script and the real-data scoring: see `docs/jerico_tasks.md` |
 | Statistics and DS experiments | Scripts ready: `scripts/analyze.py`, `scripts/ds_experiments.py` |
 
 ## Setup
@@ -97,12 +97,12 @@ With one replicate per condition (pilot), a band is only the spread over the two
 ## Layout
 
 ```
-motifbench/   alphabet, profiles, generator, background, shuffle, metrics, em, gibbs, cnn, realdata, api
+motifbench/   alphabet, profiles, generator, background, shuffle, metrics, em, gibbs, cnn, api
 runner/       protocol, grid, tasks (run one job), coordinator, wal, scheduling, worker, local, compare, CLI
-scripts/      demo, fetch_encode, choose_tuned, fit_runtime_model, analyze, ds_experiments, check_determinism,
+scripts/      demo, choose_tuned, fit_runtime_model, analyze, ds_experiments, check_determinism,
               collect_results, make_figures, build_profiles
-data/         profiles.json (JASPAR 2024), tuned_settings.json, runtime_model.json; encode/ after fetch_encode.py
-docs/         review_response.md (what changed for each review point)
+data/         profiles.json (JASPAR 2024), tuned_settings.json, runtime_model.json
+docs/         review_response.md (what changed for each review point), jerico_tasks.md
 results/      tune.zip and pilot2.zip (session 10 runs)
 tests/        pytest suite; reference_gibbs.py is the pre-S9 Gibbs sampler, kept to check the faster one
 ```
@@ -153,10 +153,10 @@ On Windows, allow Python through the firewall when it asks (private networks), o
 cannot connect. If laptop A crashes or is closed, start the same coordinator command again: it replays
 `results/main/coordinator.wal`, and the workers reconnect within a minute.
 
-**2. Real data (Jerico).** On a laptop with internet:
+**2. Real data (Jerico).** After writing `scripts/fetch_encode.py` and `motifbench/realdata.py` (spec in `docs/jerico_tasks.md`), on a laptop with internet:
 
 ```bash
-python scripts/fetch_encode.py              # about 15 minutes; writes data/encode/*.json
+python scripts/fetch_encode.py              # writes data/encode/*.json
 git add data/encode && git commit -m "Add ENCODE peak sequences" && git push
 python -m runner local --grid encode --workers 4 --results results/encode --schedule lpt
 ```
@@ -184,10 +184,7 @@ Commit the result folders as zip files rather than thousands of small files. `re
 
 | Session | Brian | Jerico |
 | --- | --- | --- |
-| 11 | Start the main grid (coordinator on his laptop); check the first results | `fetch_encode.py`; join the main grid as workers; update `collect_results.py` and `make_figures.py` for the new dataset names (see below) |
+| 11 | Start the main grid (coordinator on his laptop); check the first results | Write `fetch_encode.py` and `realdata.py` and download the data; join the main grid as workers; update `collect_results.py` and `make_figures.py` (all in `docs/jerico_tasks.md`) |
 | 12 | `analyze.py` on both grids; DS experiments on his laptop | ENCODE grid; DS experiments on his laptop; figures for the report |
 
-Jerico's update to `collect_results.py`: dataset IDs now start with the generator
-(`zoops_N500_f050_high_r00`, `realistic_...`), the strength can be `vlow`, and results carry
-`generator`, `strength`, `similarity_merged` (CNN) and `epochs`/`early_stopped` (CNN). Make the regex accept
-the optional generator prefix, keep those columns, and give `make_figures.py` one row of panels per generator.
+Details of Jerico's tasks: `docs/jerico_tasks.md`.

@@ -155,7 +155,7 @@ ENCODE_FACTORS = {"CTCF": "MA0139.2", "CEBPB": "MA0466.4", "EGR1": "MA0162.5",
 def make_encode_jobs(factors=tuple(ENCODE_FACTORS), n_values=(50, 100, 500), replicates=10,
                      methods=("em", "gibbs", "cnn"), restarts=2, settings=None):
     """Real-data check: random subsets of N ENCODE peak sequences per factor
-    (5 x 3 x 10 x 3 x 2 = 900 jobs). Needs data/encode/ from scripts/fetch_encode.py."""
+    (5 x 3 x 10 x 3 x 2 = 900 jobs). Needs data/encode/ and motifbench/realdata.py (docs/jerico_tasks.md)."""
     settings = settings if settings is not None else tuned_settings()
     jobs = []
     for factor, n in itertools.product(factors, n_values):
