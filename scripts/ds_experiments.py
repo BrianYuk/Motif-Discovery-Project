@@ -113,14 +113,17 @@ def crash(base, ref, cores):
     t0 = time.perf_counter()
     coord = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     log = coord.communicate()[0]
-    for p in workers.values():
-        p.join(timeout=30)
+    finish_s = time.perf_counter() - t0          # grid complete when the coordinator exits
+    for p in workers.values():                   # a worker that missed DONE is still retrying
+        p.join(timeout=5)
+        if p.is_alive():
+            p.terminate()
     report = compare(ref, d)
     wal = [json.loads(line) for line in (d / "coordinator.wal").read_text().splitlines()]
     return {"jobs": n_jobs, "done_when_killed": done_at_kill,
             "coordinator_starts": sum(r["t"] == "start" for r in wal),
             "recovery_line": next((l for l in log.splitlines() if l.startswith("recovered")), ""),
-            "finish_after_restart_s": time.perf_counter() - t0,
+            "finish_after_restart_s": finish_s,
             "identical_results": report["identical"], "mismatched": report["mismatched"],
             "missing": report["only_a"]}
 
@@ -161,7 +164,10 @@ def main():
     ap.add_argument("--out", default="results/ds")
     ap.add_argument("--only", nargs="+", choices=("speedup", "lpt", "crash", "baselines"))
     ap.add_argument("--cores", type=int, default=os.cpu_count())
+    ap.add_argument("--grid", default="bench", help="job grid (default bench; tiny for a quick check)")
     args = ap.parse_args()
+    global GRID
+    GRID = args.grid
     base = Path(args.out)
     base.mkdir(parents=True, exist_ok=True)
     ref = base / "reference_p1"

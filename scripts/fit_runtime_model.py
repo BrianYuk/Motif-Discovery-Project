@@ -8,6 +8,7 @@ times depend on the machine, but LPT only needs their order, which is stable
 across machines.
 """
 import argparse
+import re
 import json
 import statistics
 from collections import defaultdict
@@ -22,7 +23,7 @@ def fit(results_dir):
         r = json.loads(f.read_text())
         if "dataset_id" not in r:
             continue
-        n = int(r["dataset_id"].split("_")[0][1:])
+        n = int(re.search(r"(?:^|_)N(\d+)_", r["dataset_id"]).group(1))   # N500_... or zoops_N500_...
         times[(r["method"], n)].append(r["runtime_s"])
     table = defaultdict(dict)
     for (method, n), ts in sorted(times.items()):

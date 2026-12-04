@@ -25,7 +25,7 @@ Session 10 answered the methodology review (see `docs/review_response.md`) and f
 
 ```bash
 python -m pip install -r requirements.txt     # numpy, scipy, torch (CNN only), pytest
-python -m pytest -q                           # about 20 s
+python -m pytest -q                           # about 1 minute
 ```
 
 The JASPAR 2024 matrices are already in `data/profiles.json`, so nothing is downloaded at run time.
@@ -97,18 +97,33 @@ With one replicate per condition (pilot), a band is only the spread over the two
 ## Layout
 
 ```
-motifbench/   alphabet, profiles, generator, shuffle, metrics, em, gibbs, cnn, api (find_motif)
-runner/       protocol, grid, tasks (run one job), coordinator, worker, local, compare, CLI
-scripts/      demo.py, check_determinism.py, build_profiles.py
-data/         profiles.json (JASPAR 2024 count matrices)
+motifbench/   alphabet, profiles, generator, background, shuffle, metrics, em, gibbs, cnn, realdata, api
+runner/       protocol, grid, tasks (run one job), coordinator, wal, scheduling, worker, local, compare, CLI
+scripts/      demo, fetch_encode, choose_tuned, fit_runtime_model, analyze, ds_experiments, check_determinism,
+              collect_results, make_figures, build_profiles
+data/         profiles.json (JASPAR 2024), tuned_settings.json, runtime_model.json; encode/ after fetch_encode.py
+docs/         review_response.md (what changed for each review point)
+results/      tune.zip and pilot2.zip (session 10 runs)
 tests/        pytest suite; reference_gibbs.py is the pre-S9 Gibbs sampler, kept to check the faster one
 ```
 
 ## Findings so far, worth discussing in the reports
 
-- **EM converges out of phase.** Without phase shifts, EM on 2,000 sequences found NFE2 three or four columns off (similarity 0.6 to 0.7, raw site F1 0, offset-aligned F1 0.7 to 0.9). Adding a phase-shift search after convergence, as Gibbs samplers do, fixed it (similarity 1.00, F1 0.97 to 0.99).
-- **ZOOPS overestimates the share of sequences with a site.** With 20% carriers, EM's estimated share can approach 50%, and weak look-alike sites lower precision. This is method behaviour, not a bug, and is what RQ2 measures.
-- **The CNN needs data.** From 300 sequences up it recovers NFE2 reliably (similarity about 0.9); at 100 sequences it often fails, especially when only half carry a site. This is the pattern H1 predicts. Its training settings (patience 15, learning rate 0.01) are provisional until the pilot tuning.
+From sessions 7 to 9:
+
+- **EM converges out of phase.** Without phase shifts, EM on 2,000 sequences found NFE2 three or four columns off (similarity 0.6 to 0.7, raw site F1 0). A phase-shift search after convergence fixed it.
+- **ZOOPS overestimates the share of sequences with a site** when few carry one; weak look-alike sites lower precision.
+
+From session 10 (tuning: `results/tune.zip`, 768 jobs; revised pilot: `results/pilot2.zip`, 216 jobs, one replicate, so descriptive only):
+
+- **Tuning, equal budget (8 configurations each, 32 tuning datasets).** Mean similarity of the chosen configuration: EM 0.92 (50 screened starts), Gibbs sampling 0.98 (300 sweeps, phase shifts every 3), CNN 0.61 (the original settings won; recovered on 47% of tuning datasets). Tuning did not close the gap, so the gap is not an artefact of an untuned CNN, within this search space.
+- **The readout is not the bottleneck.** The merged-filter readout scored the same as the single-filter one in all 8 CNN configurations (differences under 0.01) and in the revised pilot (+0.001 on average).
+- **Wider filters helped on some datasets but not on average.** A filter twice the motif width recovered motifs that width-10 filters missed on single examples (N = 500, 20% carriers: 0.18 to 0.98), but over the 32 tuning datasets width 10 was better. Report both.
+- **The ceiling effect is gone.** In the revised pilot, EM and Gibbs sampling range from about 0.5 (N = 50, 10% carriers, 8-bit motifs) to 1.0, so the main grid can separate the methods.
+- **Breaking EM's model did not hurt the classical methods here.** With a Markov background estimated from the data and both strands, EM and Gibbs sampling scored as well or better on the realistic generator as on the matched one (pilot: at N = 2,000, EM 1.00 vs 0.92, Gibbs 0.99 vs 0.93). Several sites per carrier give them more signal. This is the answer to the reviewer's main point, to be confirmed with ten replicates.
+- **Early stopping fired in every CNN run** (after 16 to 26 epochs) with the tuned settings, and the CNN was tuned on N = 100 and 500 only, so its N = 2,000 results are an extrapolation; its results also vary widely between datasets (0.19 to 1.00 at N = 2,000). Report as limitations.
+- **Run time with the tuned settings** (2-core cloud machine): EM 117 s, Gibbs 73 s, CNN 6 s per job at N = 2,000; the main grid is about 25 CPU-hours there, so roughly 2 to 3 hours on two 4-core laptops.
+- **Runner.** A coordinator killed mid-grid and restarted from its write-ahead log finished the remaining jobs in under a second with results identical to a one-worker run; multiprocessing and Dask baselines give identical results too (`scripts/ds_experiments.py`, checked on the tiny grid).
 
 ## Who did what
 
@@ -116,13 +131,14 @@ tests/        pytest suite; reference_gibbs.py is the pre-S9 Gibbs sampler, kept
 | --- | --- | --- |
 | 7 to 8 | Generator, metrics, EM, Gibbs, CNN, basic runner | |
 | 9 | Heartbeats, leases, retries; Gibbs speed-up | Results table and figures (`collect_results.py`, `plots.py`, demo logos) |
+| 10 | Write-ahead log, LPT, reconnecting workers; methodology revision after the review; tuning; revised pilot; ENCODE, analysis and DS scripts | |
 
 ## Sessions 11 and 12: what to run
 
 Everything below is deterministic: a job gives the same result on any machine and any
 number of workers, and a grid that is stopped can be restarted with the same command.
 
-**1. Main grid (both laptops, about 14 CPU-hours, so about 2 hours on two 4-core laptops).**
+**1. Main grid (both laptops; about 25 CPU-hours on the cloud machine, so roughly 2 to 3 hours on two 4-core laptops).**
 Use LPT so the long N = 2,000 jobs start first.
 
 ```bash
@@ -162,7 +178,7 @@ python scripts/analyze.py results/main --out analysis/main
 python scripts/analyze.py results/encode --out analysis/encode
 ```
 
-Commit the result folders as zip files (`results/main.zip`, ...) rather than thousands of small files.
+Commit the result folders as zip files rather than thousands of small files. `results/` is in `.gitignore`, so add them with `git add -f results/main.zip`.
 
 ## Who does what next
 
