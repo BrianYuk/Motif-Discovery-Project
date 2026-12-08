@@ -35,51 +35,91 @@ class _Heartbeat:
         self._thread.join()
 
 
-def run_worker(host: str, port: int, name: str = None, log=print, connect_timeout=30.0,
-               heartbeats: bool = True):
-    name = name or f"{socket.gethostname()}-{os.getpid()}"
-    deadline = time.time() + connect_timeout
+def _connect(host, port, timeout):
+    deadline = time.time() + timeout
     while True:
         try:
-            sock = socket.create_connection((host, port))
-            break
+            return socket.create_connection((host, port))
         except OSError:
             if time.time() > deadline:
                 raise
             time.sleep(0.2)
-    stream = sock.makefile("rwb")
-    write_lock = threading.Lock()
 
-    def send(msg):
-        with write_lock:
-            P.send(stream, msg)
 
+def run_worker(host: str, port: int, name: str = None, log=print, connect_timeout=30.0,
+               heartbeats: bool = True, reconnect_s: float = 0.0):
+    """Run jobs until the coordinator says DONE.
+
+    With reconnect_s > 0 the worker survives a coordinator crash: when the
+    connection drops it keeps trying to reconnect for up to reconnect_s seconds,
+    first re-sends any result it could not deliver, then asks for more work.
+    With reconnect_s == 0 a closed connection ends the worker (the old behaviour).
+    """
+    name = name or f"{socket.gethostname()}-{os.getpid()}"
     n_jobs = 0
-    try:
-        while True:
-            send({"type": P.REQUEST, "worker": name})
-            msg = P.recv(stream)
-            if msg is None or msg["type"] == P.DONE:
-                break
-            if msg["type"] == P.WAIT:
-                time.sleep(msg.get("seconds", 0.5))
-                continue
-            job = msg["job"]
-            if heartbeats:
-                with _Heartbeat(send, name, job["job_id"], msg.get("heartbeat_s", 2.0)):
+    undelivered = None            # a finished result the coordinator has not acknowledged
+    timeout = connect_timeout
+    while True:
+        try:
+            sock = _connect(host, port, timeout)
+        except OSError:
+            if undelivered is not None:
+                log(f"[{name}] gave up delivering {undelivered['job_id']}: coordinator unreachable")
+            if timeout is connect_timeout:
+                raise
+            return n_jobs
+        stream = sock.makefile("rwb")
+        write_lock = threading.Lock()
+
+        def send(msg):
+            with write_lock:
+                P.send(stream, msg)
+
+        finished = False
+        try:
+            if undelivered is not None:
+                send(undelivered)
+                P.recv(stream)  # ACK (stored or a duplicate)
+                log(f"[{name}] re-delivered {undelivered['job_id']} after reconnecting")
+                undelivered = None
+            while True:
+                send({"type": P.REQUEST, "worker": name})
+                msg = P.recv(stream)
+                if msg is None:
+                    break                       # connection closed without DONE
+                if msg["type"] == P.DONE:
+                    finished = True
+                    break
+                if msg["type"] == P.WAIT:
+                    time.sleep(msg.get("seconds", 0.5))
+                    continue
+                job = msg["job"]
+                if heartbeats:
+                    with _Heartbeat(send, name, job["job_id"], msg.get("heartbeat_s", 2.0)):
+                        result = run_job(job)
+                else:
                     result = run_job(job)
-            else:
-                result = run_job(job)
-            result["worker"] = name
-            send({"type": P.RESULT, "worker": name, "job_id": job["job_id"], "result": result})
-            P.recv(stream)  # ACK
-            n_jobs += 1
-            log(f"[{name}] finished {job['job_id']} in {result['runtime_s']:.2f}s")
-    finally:
-        stream.close()
-        sock.close()
-    return n_jobs
+                result["worker"] = name
+                undelivered = {"type": P.RESULT, "worker": name, "job_id": job["job_id"], "result": result}
+                send(undelivered)
+                if P.recv(stream) is None:
+                    break                       # no ACK: keep the result and resend it
+                undelivered = None
+                n_jobs += 1
+                log(f"[{name}] finished {job['job_id']} in {result['runtime_s']:.2f}s")
+        except (OSError, ValueError):
+            pass                                # connection lost mid-message
+        finally:
+            try:
+                stream.close()
+                sock.close()
+            except OSError:
+                pass
+        if finished or reconnect_s <= 0:
+            return n_jobs
+        log(f"[{name}] lost the coordinator; reconnecting for up to {reconnect_s:.0f}s")
+        timeout = reconnect_s
 
 
-def worker_process(host: str, port: int, name: str):
-    run_worker(host, port, name=name)
+def worker_process(host: str, port: int, name: str, reconnect_s: float = 0.0):
+    run_worker(host, port, name=name, reconnect_s=reconnect_s)

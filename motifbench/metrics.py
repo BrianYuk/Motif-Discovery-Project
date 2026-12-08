@@ -61,10 +61,47 @@ def site_metrics(predicted, true, tolerance: int = 2) -> dict:
     return {"precision": precision, "recall": recall, "f1": f1, "tp": tp, "fp": fp, "fn": fn}
 
 
+def site_metrics_multi(predicted, planted, tolerance: int = 2) -> dict:
+    """Site metrics when a sequence may hold several planted sites.
+    planted[n] is the list of planted starts in sequence n. A prediction is a hit if
+    it lies within `tolerance` of any planted site in its sequence. Precision =
+    hits / predictions; recall = carrier sequences with a hit / carrier sequences.
+    With at most one site per sequence this equals site_metrics."""
+    if len(predicted) != len(planted):
+        raise ValueError("predicted and planted must have one entry per sequence")
+    hits = preds = carriers = carriers_hit = 0
+    for p, ts in zip(predicted, planted):
+        hit = p is not None and any(abs(p - t) <= tolerance for t in ts)
+        preds += p is not None
+        hits += hit
+        carriers += bool(ts)
+        carriers_hit += hit and bool(ts)
+    precision = hits / preds if preds else 0.0
+    recall = carriers_hit / carriers if carriers else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {"precision": precision, "recall": recall, "f1": f1, "tp": hits,
+            "fp": preds - hits, "fn": carriers - carriers_hit}
+
+
 def align_sites(predicted, offset: int, strand: str = "+"):
     if strand != "+":
         return list(predicted)
     return [None if a is None else a - offset for a in predicted]
+
+
+def align_sites_stranded(predicted, strands, offset: int, align_strand: str = "+"):
+    """Shift predicted starts by the offset between the found and planted PWMs.
+    A site read in the same orientation as the alignment moves by -offset, one
+    read in the opposite orientation by +offset (strands[n] is the strand of
+    prediction n, "+" when unknown)."""
+    out = []
+    for p, st in zip(predicted, strands or [None] * len(predicted)):
+        if p is None:
+            out.append(None)
+        else:
+            same = (st or "+") == align_strand
+            out.append(p - offset if same else p + offset)
+    return out
 
 
 def consensus(pwm: np.ndarray) -> str:

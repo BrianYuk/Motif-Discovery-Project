@@ -1,7 +1,8 @@
 import numpy as np
 from scipy.special import logsumexp
 
-from .em import log_ratio_scores, windows
+from .background import prepare
+from .em import log_ratio_scores
 
 DEFAULT_PSEUDOCOUNT = 0.25
 
@@ -39,11 +40,11 @@ def _draw(logits, rng):
     return int(cdf.searchsorted(rng.random(), side="right"))
 
 
-def gibbs_single(X, width, rng, background, pseudocount=DEFAULT_PSEUDOCOUNT,
+def gibbs_single(prep, rng, pseudocount=DEFAULT_PSEUDOCOUNT,
                  n_sweeps=200, burn_in=50, shift_every=5, max_shift=2, zoops=True):
-    win = windows(X, width)
+    win, log_bg = prep.win, prep.bgw            # bgw: (N, M) background log-probability per window
+    width = prep.width
     n_seqs, m = win.shape[0], win.shape[1]
-    log_bg = np.log(np.asarray(background, dtype=float))
     cols = np.arange(width)
     log_gamma_scale = np.log(1.0 / m)
 
@@ -60,8 +61,8 @@ def gibbs_single(X, width, rng, background, pseudocount=DEFAULT_PSEUDOCOUNT,
                 counts[win[n, a_old], cols] -= 1.0   # one cell per column, so plain indexing is exact
                 k_total -= 1
             k = k_total
-            log_odds = np.log((counts + pseudocount) / (k + 4 * pseudocount)) - log_bg[:, None]
-            S = log_odds[win[n], cols].sum(axis=-1)                       # m
+            log_pwm = np.log((counts + pseudocount) / (k + 4 * pseudocount))
+            S = log_pwm[win[n], cols].sum(axis=-1) - log_bg[n]           # M
             if zoops:
                 gamma = (k + 1) / (n_seqs - 1 + 2)                        # Beta(1,1) prior
                 logits[0] = np.log1p(-gamma)
@@ -76,7 +77,7 @@ def gibbs_single(X, width, rng, background, pseudocount=DEFAULT_PSEUDOCOUNT,
                 k_total += 1
 
         if shift_every and sweep % shift_every == 0:
-            sites = _best_phase_shift(win, sites, log_bg, pseudocount, max_shift)
+            sites = _best_phase_shift(prep, sites, pseudocount, max_shift)
             counts = _site_counts(win, sites)
             k_total = sum(a is not None for a in sites)
 
@@ -89,27 +90,33 @@ def gibbs_single(X, width, rng, background, pseudocount=DEFAULT_PSEUDOCOUNT,
     return {"pwm": pwm, "sites": best_sites, "score": score}
 
 
-def _best_phase_shift(win, sites, log_bg, pseudocount, max_shift):
-    # Try sliding every site by -max_shift..max_shift; keep the shift that scores best.
-    m = win.shape[1]
+def _best_phase_shift(prep, sites, pseudocount, max_shift):
+    # Try sliding every site by -max_shift..max_shift (in motif orientation, so a
+    # reverse-strand site stays on its strand); keep the shift that scores best.
+    win, log_bg = prep.win, prep.bgw
     best_score, _ = zoops_score(win, sites, log_bg, pseudocount)
     best = sites
     for s in range(-max_shift, max_shift + 1):
         if s == 0:
             continue
-        shifted = [None if a is None or not 0 <= a + s < m else a + s for a in sites]
+        shifted = [None if a is None or not prep.same_strand(a, a + s) else a + s for a in sites]
         score, _ = zoops_score(win, shifted, log_bg, pseudocount)
         if score > best_score:
             best_score, best = score, shifted
     return list(best)
 
 
-def find_motif_gibbs(X, width, seed=0, n_starts=1, background=(0.25,) * 4, **kwargs) -> dict:
+def find_motif_gibbs(X, width, seed=0, n_starts=1, background=(0.25,) * 4, both_strands=False,
+                     **kwargs) -> dict:
     # Run the sampler from `n_starts` seeds and keep the best-scoring alignment.
     rng = np.random.default_rng(seed)
+    prep = prepare(X, width, background, both_strands)
     best = None
     for _ in range(n_starts):
-        res = gibbs_single(X, width, rng, background, **kwargs)
+        res = gibbs_single(prep, rng, **kwargs)
         if best is None or res["score"] > best["score"]:
             best = res
-    return {"pwm": best["pwm"], "sites": best["sites"], "score": best["score"], "extra": {}}
+    located = [None if a is None else prep.locate(a) for a in best["sites"]]
+    return {"pwm": best["pwm"], "sites": [None if l is None else l[0] for l in located],
+            "score": best["score"],
+            "extra": {"strands": [None if l is None else l[1] for l in located]}}
