@@ -18,6 +18,12 @@ from pathlib import Path
 
 import numpy as np
 
+try:    # check certificates the way Windows does (python -m pip install truststore)
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "data" / "encode"
 CACHE_FILE = ROOT / "data" / "encode_cache.json"
