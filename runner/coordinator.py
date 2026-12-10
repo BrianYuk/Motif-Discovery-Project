@@ -45,6 +45,9 @@ class Coordinator:
         self.assigned = {}        # job_id -> {"worker": name, "last": monotonic time of last heartbeat}
         self.done = set(done)
         self._crashed = False
+        self.first_assign_at = None
+        self.finished_at = None
+        self.workers_seen = set()
         self.wal = W.WriteAheadLog(wal_path, fsync=fsync) if use_wal else None
         self._wal(W.START, jobs=len(self.jobs), pending=len(self.pending), **self.recovered)
         self.duplicates = 0
@@ -104,6 +107,9 @@ class Coordinator:
                 attempt = self.attempts.get(job_id, 0) + 1
                 self._wal(W.ASSIGN, job_id=job_id, worker=worker, attempt=attempt)   # log first, then act
                 self.assigned[job_id] = {"worker": worker, "last": time.monotonic()}
+                self.workers_seen.add(worker)
+                if self.first_assign_at is None:
+                    self.first_assign_at = time.monotonic()   # start of the wall-time measurement
                 self.attempts[job_id] = attempt
                 return {"type": P.ASSIGN, "job": self.jobs[job_id], "heartbeat_s": self.heartbeat_s}
             if self.assigned:
@@ -155,7 +161,16 @@ class Coordinator:
 
     def _check_finished(self):
         if not self.pending and not self.assigned:
+            if self.finished_at is None:
+                self.finished_at = time.monotonic()
             self.finished.set()
+
+    @property
+    def wall_time_s(self):
+        """Seconds from the first job handed out to the last result stored (None until both happen)."""
+        if self.first_assign_at is None or self.finished_at is None:
+            return None
+        return self.finished_at - self.first_assign_at
 
     # Leases
     def check_leases(self, now=None):
