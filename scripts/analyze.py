@@ -16,6 +16,15 @@ Outputs (CSV unless noted):
   data_needed.csv  synthetic only: smallest N at which each method recovers the
                    motif in at least half (and 80%) of datasets
   readout.csv      CNN only: single-filter vs merged-filter readout, paired
+  pooled.csv       each pair of methods compared over all datasets, and over all
+                   datasets at each level of each factor (generator, N, site
+                   fraction, strength; for ENCODE: factor and N): mean difference
+                   with a paired bootstrap 95% CI, share of datasets where the
+                   first method is better, Wilcoxon signed-rank p-value, Holm-
+                   adjusted over this table. Per-condition tests (paired.csv) have
+                   only 10 datasets each and cannot pass a correction over
+                   hundreds of comparisons, so these pooled tests are the primary
+                   inference and paired.csv is read through its confidence intervals.
   overall.txt      Friedman test over all datasets (secondary; ties are common)
 """
 import argparse
@@ -161,6 +170,30 @@ def readout(d, keys, rng):
     return pd.DataFrame(rows)
 
 
+def pooled(d, keys, rng):
+    """Each pair of methods over all datasets, then within each level of each factor."""
+    wide = d.pivot_table(index=["dataset_id", *keys], columns="method", values="similarity").reset_index()
+    methods = sorted(c for c in wide.columns if c in set(d["method"]))
+    groups = [("all", "all", wide)]
+    for k in keys:
+        for level, g in wide.groupby(k):
+            groups.append((k, level, g))
+    rows = []
+    for factor, level, g in groups:
+        for a, b in itertools.combinations(methods, 2):
+            diff = (g[a] - g[b]).dropna()
+            lo, hi = boot_ci(diff, rng)
+            nz = diff[np.abs(diff) > 1e-9]
+            p_w = float(stats.wilcoxon(nz).pvalue) if len(nz) >= 6 else np.nan
+            rows.append({"factor": factor, "level": level, "a": a, "b": b, "datasets": len(diff),
+                         "mean_diff": diff.mean(), "ci_low": lo, "ci_high": hi,
+                         "a_better_share": float((diff > 1e-9).mean()),
+                         "b_better_share": float((diff < -1e-9).mean()), "p_wilcoxon": p_w})
+    out = pd.DataFrame(rows)
+    out["p_wilcoxon_holm"] = holm(out["p_wilcoxon"])
+    return out
+
+
 def overall(d):
     wide = d.pivot(index="dataset_id", columns="method", values="similarity").dropna()
     if wide.shape[1] < 3:
@@ -191,6 +224,7 @@ def main():
     if "generator" in keys:
         data_needed(s).to_csv(out / "data_needed.csv", index=False)
     readout(d, keys, rng).to_csv(out / "readout.csv", index=False, float_format="%.4f")
+    pooled(d, keys, rng).to_csv(out / "pooled.csv", index=False, float_format="%.4g")
     (out / "overall.txt").write_text(overall(d))
     if "early_stopped" in df:      # ENCODE results have epochs but not this column
         es = df[df["method"] == "cnn"].groupby("n_seqs")["early_stopped"].mean()
