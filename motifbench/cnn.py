@@ -163,7 +163,8 @@ def find_motif_cnn(X, width, seed=0, n_filters=16, background=None, both_strands
     best filter (`pwm`) and the merged readout over similar strong filters
     (`extra["pwm_merged"]`). `background` is accepted for a common interface and
     ignored: the CNN learns the background from the shuffled negatives.
-    With filter_width > width the filters are wider than the motif (a filter of
+    filter_width is a minimum (never narrower than the motif). With filter_width > width
+    the filters are wider than the motif (a filter of
     exactly the motif width often learns a shifted fragment); each readout is then
     trimmed to the `width` columns with the most information content.
     A sequence gets a predicted site where the chosen filter's best activation
@@ -176,9 +177,11 @@ def find_motif_cnn(X, width, seed=0, n_filters=16, background=None, both_strands
     torch.set_num_threads(1)              # same floating-point results on any machine size
     rng = np.random.default_rng(seed)
     data, labels = make_training_set(X, rng)
-    fw = width if filter_width is None else int(filter_width)
-    if fw < width or fw > X.shape[1]:
-        raise ValueError("filter_width must be between the motif width and the sequence length")
+    # filter_width is a minimum: a motif wider than the tuned width (CTCF's JASPAR
+    # profile is 15 columns; the synthetic motifs are 10) gets filters as wide as itself.
+    fw = width if filter_width is None else max(int(filter_width), width)
+    if fw > X.shape[1]:
+        raise ValueError("filter_width must not exceed the sequence length")
     model = build_model(fw, n_filters, both_strands)
     info = train(model, data, labels, rng, **train_kwargs)
 

@@ -1,0 +1,3 @@
+Friedman chi2 = 99.16, df = 2, p = 2.94e-22, Kendall's W = 0.331, datasets = 150
+mean rank (1 = best): cnn 2.65, em 1.55, gibbs 1.81
+share of datasets where all methods tie: 0.00
