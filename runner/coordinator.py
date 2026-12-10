@@ -44,6 +44,7 @@ class Coordinator:
         self.pending = deque(in_flight + order_jobs(waiting, self.jobs, schedule, model))
         self.assigned = {}        # job_id -> {"worker": name, "last": monotonic time of last heartbeat}
         self.done = set(done)
+        self._crashed = False
         self.wal = W.WriteAheadLog(wal_path, fsync=fsync) if use_wal else None
         self._wal(W.START, jobs=len(self.jobs), pending=len(self.pending), **self.recovered)
         self.duplicates = 0
@@ -119,6 +120,8 @@ class Coordinator:
         if job_id not in self.jobs:
             return False
         with self.lock:
+            if self._crashed:                  # a dead coordinator stores nothing (see crash())
+                return False
             self.assigned.pop(job_id, None)
             if job_id in self.done:
                 self.duplicates += 1           # first result wins
@@ -143,8 +146,12 @@ class Coordinator:
         return True
 
     def _wal(self, kind, **fields):
-        if self.wal is not None:
-            self.wal.append(kind, **fields)
+        if self.wal is not None and not self._crashed:
+            try:
+                self.wal.append(kind, **fields)
+            except ValueError:                 # log closed by crash() between the check and the write
+                if not self._crashed:
+                    raise
 
     def _check_finished(self):
         if not self.pending and not self.assigned:
@@ -205,7 +212,14 @@ class Coordinator:
 
     def crash(self):
         """Stop abruptly, as if the process died: close the socket and drop all
-        in-memory state without logging anything. Used by the recovery tests."""
+        in-memory state without logging anything. Used by the recovery tests.
+
+        A real crash stops every thread at once. Here the connection threads keep
+        running for a moment, so the flag is set under the lock: a result being
+        stored right now finishes completely (file and log record), and every
+        later one is dropped, as it would be by a dead process."""
+        with self.lock:
+            self._crashed = True
         self._stopping.set()
         if getattr(self, "_started", False):
             self.server.shutdown()        # blocks forever if serve_forever never ran
