@@ -4,3 +4,4 @@ __pycache__/
 results/
 *.tmp
 .venv/
+data/encode_cache.json

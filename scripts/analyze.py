@@ -192,7 +192,7 @@ def main():
         data_needed(s).to_csv(out / "data_needed.csv", index=False)
     readout(d, keys, rng).to_csv(out / "readout.csv", index=False, float_format="%.4f")
     (out / "overall.txt").write_text(overall(d))
-    if "epochs" in df:
+    if "early_stopped" in df:      # ENCODE results have epochs but not this column
         es = df[df["method"] == "cnn"].groupby("n_seqs")["early_stopped"].mean()
         (out / "cnn_early_stopping.csv").write_text(es.to_csv())
     print(f"{len(df)} jobs, {d['dataset_id'].nunique()} datasets -> {out}/")
