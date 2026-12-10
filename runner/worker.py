@@ -94,11 +94,17 @@ def run_worker(host: str, port: int, name: str = None, log=print, connect_timeou
                     time.sleep(msg.get("seconds", 0.5))
                     continue
                 job = msg["job"]
-                if heartbeats:
-                    with _Heartbeat(send, name, job["job_id"], msg.get("heartbeat_s", 2.0)):
+                try:
+                    if heartbeats:
+                        with _Heartbeat(send, name, job["job_id"], msg.get("heartbeat_s", 2.0)):
+                            result = run_job(job)
+                    else:
                         result = run_job(job)
-                else:
-                    result = run_job(job)
+                except Exception as err:
+                    # An error inside a job is not a lost connection: stop this worker
+                    # loudly (the coordinator retries the job elsewhere and gives up
+                    # after max_attempts), instead of exiting as if the grid were done.
+                    raise JobError(f"[{name}] job {job['job_id']} failed: {type(err).__name__}: {err}") from err
                 result["worker"] = name
                 undelivered = {"type": P.RESULT, "worker": name, "job_id": job["job_id"], "result": result}
                 send(undelivered)
@@ -119,6 +125,10 @@ def run_worker(host: str, port: int, name: str = None, log=print, connect_timeou
             return n_jobs
         log(f"[{name}] lost the coordinator; reconnecting for up to {reconnect_s:.0f}s")
         timeout = reconnect_s
+
+
+class JobError(RuntimeError):
+    """A job raised an exception (as opposed to the connection failing)."""
 
 
 def worker_process(host: str, port: int, name: str, reconnect_s: float = 0.0):
