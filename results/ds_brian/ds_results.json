@@ -40,5 +40,31 @@
    "lower_bound_s": 150.27282877500005,
    "graham_bound": 1.25
   }
+ },
+ "crash": {
+  "jobs": 48,
+  "done_when_killed": 20,
+  "coordinator_starts": 2,
+  "recovery_line": "recovered from write-ahead log: 20 done, 0 failed, 2 were running and go first",
+  "finish_after_restart_s": 234.50432150000051,
+  "identical_results": true,
+  "mismatched": [],
+  "missing": []
+ },
+ "baselines": {
+  "multiprocessing_p2_wall_s": 297.71770019999985,
+  "multiprocessing_p2_identical": true,
+  "multiprocessing_p4_wall_s": 195.05888239999967,
+  "multiprocessing_p4_identical": true,
+  "dask_p2_wall_s": 310.85080930000004,
+  "dask_p2_identical": true,
+  "dask_p4_wall_s": 193.1853183000003,
+  "dask_p4_identical": true
+ },
+ "provenance": {
+  "speedup": "rerun 2026-12-11 (commit 3a1e888), laptop idle, Best performance power mode",
+  "lpt": "rerun 2026-12-11 (commit 3a1e888), laptop idle, Best performance power mode",
+  "crash": "first run (commit 8153c80); does not depend on the reference time",
+  "baselines": "first run (commit 8153c80); absolute wall times, compare with that run's FIFO/LPT times"
  }
 }
