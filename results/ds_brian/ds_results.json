@@ -10,55 +10,35 @@
    4
   ],
   "wall_s": {
-   "1": 662.6339406000002,
-   "2": 302.9286167,
-   "4": 210.09253690000014
+   "1": 603.7220620999999,
+   "2": 321.16292039999996,
+   "4": 198.8608623
   },
   "speedup": {
    "1": 1.0,
-   "2": 2.187426027354253,
-   "4": 3.1540098966742485
+   "2": 1.8798000134887303,
+   "4": 3.035901861821505
   },
-  "amdahl_parallel_fraction": 0.92,
-  "amdahl_limit": 12.500000000000007,
+  "amdahl_parallel_fraction": 0.896,
+  "amdahl_limit": 9.615384615384617,
   "identical_results": true
  },
  "lpt": {
   "2": {
-   "fifo_wall_s": 305.8348741,
-   "fifo_simulated_s": 340.24815690000014,
-   "lpt_wall_s": 311.4488431999998,
-   "lpt_simulated_s": 336.74111310000035,
-   "lower_bound_s": 330.13431639999953,
+   "fifo_wall_s": 298.6550344,
+   "fifo_simulated_s": 312.1348237000002,
+   "lpt_wall_s": 310.28401669999994,
+   "lpt_simulated_s": 307.7809285000003,
+   "lower_bound_s": 300.5456575500001,
    "graham_bound": 1.1666666666666665
   },
   "4": {
-   "fifo_wall_s": 203.32035439999981,
-   "fifo_simulated_s": 191.9465567000002,
-   "lpt_wall_s": 189.4707384000003,
-   "lpt_simulated_s": 176.67677249999952,
-   "lower_bound_s": 165.06715819999977,
+   "fifo_wall_s": 195.93420440000023,
+   "fifo_simulated_s": 176.84411740000016,
+   "lpt_wall_s": 187.44923789999984,
+   "lpt_simulated_s": 162.96833160000008,
+   "lower_bound_s": 150.27282877500005,
    "graham_bound": 1.25
   }
- },
- "crash": {
-  "jobs": 48,
-  "done_when_killed": 20,
-  "coordinator_starts": 2,
-  "recovery_line": "recovered from write-ahead log: 20 done, 0 failed, 2 were running and go first",
-  "finish_after_restart_s": 234.50432150000051,
-  "identical_results": true,
-  "mismatched": [],
-  "missing": []
- },
- "baselines": {
-  "multiprocessing_p2_wall_s": 297.71770019999985,
-  "multiprocessing_p2_identical": true,
-  "multiprocessing_p4_wall_s": 195.05888239999967,
-  "multiprocessing_p4_identical": true,
-  "dask_p2_wall_s": 310.85080930000004,
-  "dask_p2_identical": true,
-  "dask_p4_wall_s": 193.1853183000003,
-  "dask_p4_identical": true
  }
 }
