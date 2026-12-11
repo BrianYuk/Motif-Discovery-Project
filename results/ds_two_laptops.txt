@@ -1,1 +1,1 @@
-wall time 152.9 s from the first job handed out to the last result stored; 4 workers on 2 machine(s): LAPTOP-0ADFPTFN, Reshiram. Grid: bench (48 jobs), FIFO order. Network: <campus Wi-Fi or hotspot>. Date: 2026-12-11.
+wall time 152.9 s from the first job handed out to the last result stored; 4 workers on 2 machine(s): LAPTOP-0ADFPTFN, Reshiram. Grid: bench (48 jobs), FIFO order. Network: campus Wi-Fi. Date: 2026-12-11.
