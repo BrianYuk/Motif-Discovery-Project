@@ -77,6 +77,11 @@ def main(argv=None):
         coord.stop()
         print(f"all {len(coord.done)} jobs done; requeued: {coord.requeues}; "
               f"failed: {len(coord.failed)}; duplicates discarded: {coord.duplicates}")
+        if coord.wall_time_s is not None:
+            hosts = sorted({w.rsplit("-w", 1)[0] for w in coord.workers_seen})
+            print(f"wall time {coord.wall_time_s:.1f} s from the first job handed out to the last "
+                  f"result stored; {len(coord.workers_seen)} workers on {len(hosts)} machine(s): "
+                  f"{', '.join(hosts)}")
     elif args.cmd == "worker":
         from .worker import run_worker
         n = run_worker(args.host, args.port, name=args.name, reconnect_s=args.reconnect)
