@@ -1,0 +1,64 @@
+{
+ "machine": {
+  "cores": 24,
+  "platform": "win32"
+ },
+ "speedup": {
+  "workers": [
+   1,
+   2,
+   4
+  ],
+  "wall_s": {
+   "1": 378.97336220000034,
+   "2": 240.3695688000007,
+   "4": 170.87581599999976
+  },
+  "speedup": {
+   "1": 1.0,
+   "2": 1.5766278738691952,
+   "4": 2.2178291291963803
+  },
+  "amdahl_parallel_fraction": 0.732,
+  "amdahl_limit": 3.731343283582089,
+  "identical_results": true
+ },
+ "lpt": {
+  "2": {
+   "fifo_wall_s": 242.46724189999986,
+   "fifo_simulated_s": 196.7041482999939,
+   "lpt_wall_s": 228.00299479999921,
+   "lpt_simulated_s": 188.77762499999517,
+   "lower_bound_s": 188.6718879999944,
+   "graham_bound": 1.1666666666666665
+  },
+  "4": {
+   "fifo_wall_s": 168.9458911999991,
+   "fifo_simulated_s": 115.58501789999536,
+   "lpt_wall_s": 143.68179400000008,
+   "lpt_simulated_s": 96.19185269999798,
+   "lower_bound_s": 94.3359439999972,
+   "graham_bound": 1.25
+  }
+ },
+ "crash": {
+  "jobs": 48,
+  "done_when_killed": 20,
+  "coordinator_starts": 2,
+  "recovery_line": "recovered from write-ahead log: 20 done, 0 failed, 2 were running and go first",
+  "finish_after_restart_s": 177.2539781000014,
+  "identical_results": true,
+  "mismatched": [],
+  "missing": []
+ },
+ "baselines": {
+  "multiprocessing_p2_wall_s": 243.8480668000011,
+  "multiprocessing_p2_identical": true,
+  "multiprocessing_p4_wall_s": 174.43874399999913,
+  "multiprocessing_p4_identical": true,
+  "dask_p2_wall_s": 262.99684960000013,
+  "dask_p2_identical": true,
+  "dask_p4_wall_s": 181.7453792999986,
+  "dask_p4_identical": true
+ }
+}
