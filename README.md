@@ -368,7 +368,7 @@ bar.*
   48 jobs in 152.9 s, 3.95 times faster than one worker on Brian's laptop. Wi-Fi cost little:
   each message is small and each job takes seconds to minutes.
 
-The main grid took about 12 hours with 12 workers.
+The main grid ran on Brian's laptop with 12 workers in 9.9 hours of wall time (118 CPU-hours), with no requeued or failed jobs.
 
 ## 7. Response to the methodology review
 
