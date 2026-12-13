@@ -17,14 +17,14 @@ the methods on real ChIP-seq peaks from ENCODE (150 datasets, 900 jobs).
 
 The classical methods won. On synthetic data the CNN's motif scored 0.24 lower than EM's
 (similarity, 95% CI 0.22 to 0.26) and lost on 87% of datasets. It needed 500 to 2,000
-sequences where EM and Gibbs sampling needed 50 to 100. On ENCODE peaks the gap shrank to
-0.085 (CI 0.063 to 0.109) and the CNN still lost on 83% of datasets. EM and Gibbs sampling
+sequences where EM and Gibbs sampling needed 50 to 100. On ENCODE peaks the similarity gap
+shrank to 0.085 (CI 0.063 to 0.109), and the CNN lost on 83% of datasets. EM and Gibbs sampling
 finished close to each other. The CNN's advantage is speed: at N = 2,000 a CNN job took 36 s
 and an EM job 540 s.
 
-We ran every job on a job runner we wrote ourselves: a coordinator and workers that talk over
-TCP, survive a killed worker or a killed coordinator, and give identical results on any number
-of machines. Four workers ran the 48-job benchmark 3.04 times faster than one worker on
+We ran all 5,220 jobs on a runner we wrote: a coordinator and workers that talk over TCP. You
+can kill a worker or the coordinator mid-run, restart it, and get identical results on any
+number of machines. Four workers ran the 48-job benchmark 3.04 times faster than one worker on
 Brian's laptop, and two laptops over campus Wi-Fi finished it in 153 s.
 
 ## Contents
@@ -44,7 +44,7 @@ Brian's laptop, and two laptops over campus Wi-Fi finished it in 153 s.
 ## 1. Question
 
 A motif is a short DNA pattern that a protein binds, written as a position weight matrix
-(PWM): one column per position, four base probabilities per column. Motif discovery takes a
+(PWM): one column per position, four base probabilities per column. A motif finder takes a
 set of sequences that share the pattern somewhere and returns the PWM.
 
 EM (MEME's approach) and Gibbs sampling model the sequences themselves. A CNN learns filters
@@ -109,15 +109,14 @@ they estimate from their input.
 **EM** (`motifbench/em.py`) fits the ZOOPS model (zero or one occurrence per sequence). It
 screens 50 candidate starts, runs EM from the best, and then tries shifting the motif by a few
 positions, because EM can converge on a motif shifted off its true start. For each location it
-adds the posteriors of both strands, so it does not split a palindromic site such as CEBPB's
-between them.
+adds the posteriors of both strands, so a palindromic site such as CEBPB's counts once, whole.
 
 **Gibbs sampling** (`motifbench/gibbs.py`) samples one site per sequence at a time from the
 current PWM for 300 sweeps (75 burn-in) and tries a phase shift every 3 sweeps. It keeps the
 counts up to date as sites move, which made it 4.7 times faster than our first version.
 
 **CNN** (`motifbench/cnn.py`, PyTorch) has one convolution layer with 16 filters, a global
-max-pool and one output. It scans both strands with the same filters. Training uses Adam
+max-pool and one output. It scans both strands with the same filters. We train it with Adam
 (learning rate 0.01), batches of 64 and early stopping on 20% held-out data (patience 15,
 up to 100 epochs). We read the PWM from the filter whose activations best separate the
 classes: we stack the windows where that filter fires, trim the result to the motif width by
@@ -199,7 +198,7 @@ Gibbs sampling does better on high-information motifs (−0.044, Holm p = 0.002)
 
 Breaking EM's model did not hurt the classical methods. They scored higher on the realistic
 generator than on the matched one (EM at N = 2,000: 0.97 vs 0.94), because carriers hold up to
-three sites and so give more signal. The CNN gained too and stayed behind.
+three sites and so give more signal. The CNN gained too and stayed 0.22 to 0.26 behind EM.
 
 ![Synthetic logos](docs/figures/logos_synthetic_CEBPB.png)
 
@@ -254,7 +253,7 @@ From N = 100 on, the motifs EM and Gibbs sampling find separate peaks from shuff
 the JASPAR motifs do (0.901). The JASPAR motifs come from other experiments, and our motifs fit
 these peaks.
 
-| Pooled paired difference (150 datasets) | Mean | 95% CI | First method better on | Holm p |
+| Pooled paired difference in similarity (150 datasets) | Mean | 95% CI | First method better on | Holm p |
 | --- | --- | --- | --- | --- |
 | CNN − EM | −0.085 | −0.109 to −0.063 | 17.3% | 2.7e−12 |
 | CNN − Gibbs | −0.078 | −0.102 to −0.056 | 18.0% | 1.8e−11 |
@@ -272,7 +271,7 @@ Friedman: χ² = 99.2, p = 2.9e−22, W = 0.33; mean ranks EM 1.55, Gibbs 1.81, 
 
 The CNN lost on CTCF, EGR1 and GABPA on 90 to 100% of datasets. On CEBPB we found no
 difference (Holm p = 1). ATF3 was hard for all three: its experiment had the fewest peaks
-(7,873), and the JASPAR motif itself reached an AUROC of 0.711 on these peaks. EM beat Gibbs
+(7,873), and its JASPAR motif reached an AUROC of 0.711 on these peaks. EM beat Gibbs
 sampling on ATF3 (93% of datasets, Holm p = 5e−5).
 
 ![ENCODE logos](docs/figures/logos_encode_CTCF.png)
@@ -282,18 +281,18 @@ sampling report it on the other strand. Figure by Jerico.*
 
 ### 5.4 Why the CNN falls behind: three checks
 
-- **The readout is not the cause.** Merging similar filters changed similarity by +0.0004 on
+- **The readout did not cause the gap.** Merging similar filters changed similarity by +0.0004 on
   average (range −0.022 to +0.015 over 72 conditions; CI covers zero in 64). On ENCODE: 0.739
   merged vs 0.737 single.
 - **Wider filters did not help on average.** Filters twice the motif width rescued single
   datasets in tuning but lost over all 32 tuning datasets.
-- **Early stopping fires almost every time**: in 98.6%, 99.7%, 100% and 100% of CNN runs at
+- **Early stopping fires in nearly all runs**: 98.6%, 99.7%, 100% and 100% of CNN runs at
   N = 50, 100, 500 and 2,000. The tuned CNN stops after the validation loss stalls, and with few
   carriers the validation set holds a handful of them. Fixed-epoch training lost in tuning.
 
-The CNN solves a classification task and the motif comes out on the side. With few carriers,
-the network can separate the classes with a fragment of the motif, and the readout returns that
-fragment (Figure 2).
+We read the result this way: the CNN learns to classify, and the motif is a by-product. With few
+carriers, a fragment of the motif separates the classes, training stops there, and the readout
+returns that fragment (Figure 2).
 
 ### 5.5 Cost
 
@@ -307,7 +306,7 @@ Mean CPU time per job, in seconds, on the laptops with 12 jobs running at once:
 
 On ENCODE (100 bp sequences, N = 500) a job took EM 9.9 s, Gibbs 14.2 s and CNN 1.8 s. The
 CNN runs 10 to 15 times faster at the largest N. It pays for that speed with data: where it
-reaches the classical methods' quality at all, it needs far more sequences.
+reaches the classical methods' quality at all, it needs 2 to 40 times more sequences (5.2).
 
 ## 6. Distributed job runner
 
@@ -322,13 +321,13 @@ The main grid holds 4,320 jobs, and EM jobs at N = 2,000 took 280 to 1,450 s eac
   missed heartbeats the coordinator puts the job back at the front of the queue. After 3 failed
   attempts it writes the job to `failed/` and goes on.
 - **Exactly once.** The first result for a job wins; the coordinator discards a late duplicate.
-  It writes each result to a temp file and renames it, so a crash never leaves half a file.
+  It writes each result to a temp file and renames it, so a crash leaves no half-written file.
 - **Write-ahead log.** The coordinator logs each assignment and result before acting on it. A
   restarted coordinator replays the log, puts jobs that were running first in the queue, and
   workers reconnect by themselves.
-- **LPT scheduling.** A run-time model fitted on the pilot run (`data/runtime_model.json`)
-  predicts each job's time, and the coordinator hands out the longest jobs first.
-- **Determinism.** Every seed comes from a hash of the job ID, so a job gives the same result on
+- **LPT scheduling.** We fitted a run-time model on the pilot run (`data/runtime_model.json`).
+  The coordinator uses it to predict each job's time and hands out the longest jobs first.
+- **Determinism.** We derive each seed from a hash of the job ID, so a job gives the same result on
   any worker. `python -m runner compare` checks two result folders.
 
 ### 6.2 Experiments
@@ -351,7 +350,7 @@ bar.*
 | Lower bound (total work / 4 or longest job) | 150 s | 94 s |
 | Crash test | identical results | identical results |
 
-- **Speedup.** Jerico's laptop starts faster but scales worse. Its jobs slowed down under load
+- **Speedup.** Jerico's laptop starts faster but scales worse. Its jobs slowed under load
   (measured time 1.46 times the simulated time, against 1.1 on Brian's), which matches a CPU
   that boosts one core and lowers its clock when all cores work.
 - **Scheduling.** LPT saved 5% on Brian's laptop and 15% on Jerico's. Graham's bound for LPT is
@@ -386,16 +385,16 @@ The main grid ran on Brian's laptop with 12 workers in 9.9 hours of wall time (1
 
 ## 8. Limitations
 
-- We gave every method the true motif width. Choosing the width is a separate problem.
+- We gave each method the true motif width. Choosing the width is a separate problem.
 - We tested one CNN design: one layer, single motif. Deeper networks and attribution methods
   (DeepLIFT, TF-MoDISco) may extract motifs better. Our claim covers this class of small CNN
   under an equal tuning budget.
 - We tuned the CNN on N = 100 and 500; its N = 2,000 results extrapolate the tuning.
-- Each condition has 10 datasets, too few for tests inside one condition. We rely on the pooled tests.
-- ENCODE covers five proteins in one cell line, with 100 bp windows. JASPAR motifs serve as the
-  reference, and they come from other experiments.
-- Run times come from laptops running 12 jobs at once, so they compare methods, not absolute speeds.
-- The DS experiments ran once per setting, and the two-laptop run compares machines of different speed.
+- Ten datasets per condition give too little power for tests inside one condition, so we report pooled tests.
+- Our ENCODE data cover five proteins in one cell line, with 100 bp windows. We score against
+  JASPAR motifs, which come from other experiments.
+- We measured run times on laptops running 12 jobs at once. Use them to compare methods; they don't give absolute speeds.
+- We ran each DS experiment once, and the two-laptop run combines machines of different speed.
 - The runner has no authentication. Run it on a trusted network and do not forward its port.
 
 ## 9. Who did what
