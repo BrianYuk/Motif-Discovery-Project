@@ -1,190 +1,465 @@
-# Motif Discovery: EM, Gibbs Sampling and a CNN on Planted Motifs
+# Classical vs. Deep Learning Motif Discovery
 
-Group project for SCIE6062001 Computational Biology, COMP6696001 Research Methodology,
-Artificial Intelligence and COMP6705001 Distributed Systems.
+Final project for SCIE6062001 Computational Biology, COMP6696001 Research Methodology,
+Artificial Intelligence and COMP6705001 Distributed Systems, BINUS University.
+
 Brian Yuktipada (2802523004) · Jerico Tjan (2802521112)
 
-This repository holds the benchmark (`motifbench/`) and the distributed job runner
-(`runner/`) described in the three proposals. Everything is Python.
+This README is the full report of the project. The IEEE paper condenses it.
 
-## Status: session 10
+## Summary
 
-Session 10 answered the methodology review (see `docs/review_response.md`) and finished the runner.
+We asked when a small convolutional neural network (CNN) finds a transcription-factor motif
+as well as two classical methods, expectation maximisation (EM) and Gibbs sampling, and
+what it costs. All three methods received the same input and the same tuning budget. We
+planted JASPAR motifs into synthetic DNA (720 datasets, two generators, 4,320 jobs) and ran
+the methods on real ChIP-seq peaks from ENCODE (150 datasets, 900 jobs).
 
-| Timeline item | Status |
-| --- | --- |
-| Generator and metrics | Done. **New in S10:** a second, "realistic" generator that breaks EM's model (Markov background, both strands, 1-3 sites per carrier); a very-low-information level (8 bits); site metrics for several sites per sequence |
-| EM and Gibbs | Done. **New in S10:** both strands; an order-1 background estimated from the input (the information the CNN's shuffles carry); strand posteriors added per location so palindromic sites are not split |
-| CNN | **New in S10:** both strands; filters wider than the motif, trimmed back at readout; a merged-filter readout next to the single-filter one; fixed-epoch training as an alternative to early stopping; site calls calibrated on the shuffled negatives |
-| Tuning | **New in S10:** equal budget, 8 configurations per method, on 32 tuning datasets with their own seeds; chosen settings in `data/tuned_settings.json` |
-| Runner | Done. **New in S10:** write-ahead log (a restarted coordinator resumes where it stopped), LPT scheduling from the pilot run times, workers that reconnect |
-| Real data (ENCODE) | Runner side ready (the `encode` grid, 900 jobs). Jerico writes the download script and the real-data scoring: see `docs/jerico_tasks.md` |
-| Statistics and DS experiments | Scripts ready: `scripts/analyze.py`, `scripts/ds_experiments.py` |
+The classical methods won. On synthetic data the CNN's motif scored 0.24 lower than EM's
+(similarity, 95% CI 0.22 to 0.26) and lost on 87% of datasets. It needed 500 to 2,000
+sequences where EM and Gibbs sampling needed 50 to 100. On ENCODE peaks the gap shrank to
+0.085 (CI 0.063 to 0.109) and the CNN still lost on 83% of datasets. EM and Gibbs sampling
+finished close to each other. The CNN's advantage is speed: at N = 2,000 a CNN job took 36 s
+and an EM job 540 s.
 
-## Setup
+We ran every job on a job runner we wrote ourselves: a coordinator and workers that talk over
+TCP, survive a killed worker or a killed coordinator, and give identical results on any number
+of machines. Four workers ran the 48-job benchmark 3.04 times faster than one worker on
+Brian's laptop, and two laptops over campus Wi-Fi finished it in 153 s.
 
-```bash
-python -m pip install -r requirements.txt     # numpy, scipy, torch (CNN only), pytest
-python -m pytest -q                           # about 1 minute
-```
+## Contents
 
-The JASPAR 2024 matrices are already in `data/profiles.json`, so nothing is downloaded at run time.
-`scripts/build_profiles.py` rebuilds that file with pyjaspar if needed.
+1. [Question](#1-question)
+2. [Data](#2-data)
+3. [Methods](#3-methods)
+4. [Experiments and statistics](#4-experiments-and-statistics)
+5. [Results](#5-results)
+6. [Distributed job runner](#6-distributed-job-runner)
+7. [Response to the methodology review](#7-response-to-the-methodology-review)
+8. [Limitations](#8-limitations)
+9. [Who did what](#9-who-did-what)
+10. [Reproducing the results](#10-reproducing-the-results)
+11. [Repository layout](#11-repository-layout)
 
-## Live demo
+## 1. Question
 
-```bash
-python scripts/demo.py                         # NFE2 in 150 of 300 sequences
-python scripts/demo.py --n 100 --frac 0.5      # small data: watch the CNN struggle
-python scripts/demo.py --profile MA0162.5      # a weak motif (EGR1, 11.5 bits)
-python scripts/demo.py --no-cnn                # without PyTorch
-```
+A motif is a short DNA pattern that a protein binds, written as a position weight matrix
+(PWM): one column per position, four base probabilities per column. Motif discovery takes a
+set of sequences that share the pattern somewhere and returns the PWM.
 
-It prints the planted motif and what each method found: consensus, information content
-per column, similarity to the planted matrix, site F1 and run time.
+EM (MEME's approach) and Gibbs sampling model the sequences themselves. A CNN learns filters
+that separate the sequences from shuffled copies, and we read a PWM off the best filter. Deep
+models lead on large genomic datasets, so we asked three things:
 
-## Using the methods
+- **RQ1.** How does motif quality change with the number of sequences (N), the share that carry
+  the motif and the motif's information content?
+- **RQ2.** How many sequences does each method need before it recovers the motif?
+- **RQ3.** Does the ranking hold on real binding sites, where nobody planted the answer?
 
-```python
-from motifbench import find_motif, generate_dataset, get_pwm, pwm_similarity, site_metrics
+## 2. Data
 
-planted = get_pwm("MA0841.2")                                   # NFE2
-ds = generate_dataset(planted, n_seqs=500, frac_with_site=0.5, seed=1)
-res = find_motif(ds.sequences, width=10, method="em", seed=0)   # "em", "gibbs" or "cnn"
-pwm_similarity(res["pwm"], planted)      # {"score": ..., "offset": ..., "strand": ...}
-site_metrics(res["sites"], ds.sites)     # precision, recall, F1
-```
+### 2.1 Synthetic data
 
-## Running the grid on two laptops
+Each dataset has N sequences of 200 bp. A share f of them carry the motif. We vary
+N ∈ {50, 100, 500, 2000}, f ∈ {0.5, 0.2, 0.1} and motif strength:
 
-```bash
-# Laptop A (coordinator; its own workers can join too)
-python -m runner coordinator --grid pilot --results results/pilot --port 5555
-python -m runner worker --host 127.0.0.1 --port 5555
-
-# Laptop B (same network; use laptop A's IP address)
-python -m runner worker --host 192.168.1.10 --port 5555
-
-# One machine, N worker processes
-python -m runner local --grid tiny --workers 2 --results results/tiny
-
-# Are two runs identical? (compares result hashes, ignoring run time)
-python -m runner compare results/run_a results/run_b
-```
-
-**Fault tolerance.** While a job runs, its worker sends a heartbeat every `--heartbeat` seconds (default 2). If the coordinator hears nothing for `--missed` heartbeats in a row (default 3, so 6 s), the job goes back to the front of the queue. After `--max-attempts` assignments (default 3) it is written to `<results>/failed/` and the grid finishes without it; a failed job is tried again the next time the grid is started. A late result from a worker that was wrongly declared dead is still accepted if it is the first result for that job, and discarded otherwise, so every job is counted exactly once.
-
-Grids (`runner/grid.py`): `tiny` (8 quick jobs, for tests), `pilot` (18 conditions x 1 replicate
-x 3 methods, for timing), `full` (18 conditions x 10 replicates x 3 methods x 3 restarts = 1,620 jobs).
-Every seed comes from a SHA-256 hash of the dataset or job ID, so a job gives the same result on any worker.
-
-## Figures
-
-```bash
-python -m runner local --grid pilot --workers 2 --results results/pilot
-python scripts/collect_results.py results/pilot results/pilot.csv   # one row per job
-python scripts/make_figures.py results/pilot.csv                    # writes figures/
-python scripts/demo.py --logos                                      # live demo with logos
-```
-
-`collect_results.py` splits `dataset_id` into `n_seqs`, `frac_with_site`, `strength` and `replicate`.
-`make_figures.py` saves `figures/similarity_vs_n.png` (one panel per share of sequences with a site;
-lines are the mean over runs, bands the min-max range) and `figures/logos_<condition>.png`
-(planted vs. EM, Gibbs and CNN; choose the condition with `--condition`). The plotting
-functions `plot_logo` and `plot_similarity_vs_n` are in `motifbench/plots.py`.
-With one replicate per condition (pilot), a band is only the spread over the two strength groups.
-
-## Layout
-
-```
-motifbench/   alphabet, profiles, generator, background, shuffle, metrics, em, gibbs, cnn, api
-runner/       protocol, grid, tasks (run one job), coordinator, wal, scheduling, worker, local, compare, CLI
-scripts/      demo, choose_tuned, fit_runtime_model, analyze, ds_experiments, check_determinism,
-              collect_results, make_figures, build_profiles
-data/         profiles.json (JASPAR 2024), tuned_settings.json, runtime_model.json
-docs/         review_response.md (what changed for each review point), jerico_tasks.md
-results/      tune.zip and pilot2.zip (session 10 runs)
-tests/        pytest suite; reference_gibbs.py is the pre-S9 Gibbs sampler, kept to check the faster one
-```
-
-## Findings so far, worth discussing in the reports
-
-From sessions 7 to 9:
-
-- **EM converges out of phase.** Without phase shifts, EM on 2,000 sequences found NFE2 three or four columns off (similarity 0.6 to 0.7, raw site F1 0). A phase-shift search after convergence fixed it.
-- **ZOOPS overestimates the share of sequences with a site** when few carry one; weak look-alike sites lower precision.
-
-From session 10 (tuning: `results/tune.zip`, 768 jobs; revised pilot: `results/pilot2.zip`, 216 jobs, one replicate, so descriptive only):
-
-- **Tuning, equal budget (8 configurations each, 32 tuning datasets).** Mean similarity of the chosen configuration: EM 0.92 (50 screened starts), Gibbs sampling 0.98 (300 sweeps, phase shifts every 3), CNN 0.61 (the original settings won; recovered on 47% of tuning datasets). Tuning did not close the gap, so the gap is not an artefact of an untuned CNN, within this search space.
-- **The readout is not the bottleneck.** The merged-filter readout scored the same as the single-filter one in all 8 CNN configurations (differences under 0.01) and in the revised pilot (+0.001 on average).
-- **Wider filters helped on some datasets but not on average.** A filter twice the motif width recovered motifs that width-10 filters missed on single examples (N = 500, 20% carriers: 0.18 to 0.98), but over the 32 tuning datasets width 10 was better. Report both.
-- **The ceiling effect is gone.** In the revised pilot, EM and Gibbs sampling range from about 0.5 (N = 50, 10% carriers, 8-bit motifs) to 1.0, so the main grid can separate the methods.
-- **Breaking EM's model did not hurt the classical methods here.** With a Markov background estimated from the data and both strands, EM and Gibbs sampling scored as well or better on the realistic generator as on the matched one (pilot: at N = 2,000, EM 1.00 vs 0.92, Gibbs 0.99 vs 0.93). Several sites per carrier give them more signal. This is the answer to the reviewer's main point, to be confirmed with ten replicates.
-- **Early stopping fired in every CNN run** (after 16 to 26 epochs) with the tuned settings, and the CNN was tuned on N = 100 and 500 only, so its N = 2,000 results are an extrapolation; its results also vary widely between datasets (0.19 to 1.00 at N = 2,000). Report as limitations.
-- **Run time with the tuned settings** (2-core cloud machine): EM 117 s, Gibbs 73 s, CNN 6 s per job at N = 2,000; the main grid is about 25 CPU-hours there, so roughly 2 to 3 hours on two 4-core laptops.
-- **Runner.** A coordinator killed mid-grid and restarted from its write-ahead log finished the remaining jobs in under a second with results identical to a one-worker run; multiprocessing and Dask baselines give identical results too (`scripts/ds_experiments.py`, checked on the tiny grid).
-
-## Who did what
-
-| Session | Brian | Jerico |
+| Strength | Motifs (JASPAR 2024, width 10) | Information |
 | --- | --- | --- |
-| 7 to 8 | Generator, metrics, EM, Gibbs, CNN, basic runner | |
-| 9 | Heartbeats, leases, retries; Gibbs speed-up | Results table and figures (`collect_results.py`, `plots.py`, demo logos) |
-| 10 | Write-ahead log, LPT, reconnecting workers; methodology revision after the review; tuning; revised pilot; ENCODE, analysis and DS scripts | |
+| high | CEBPB MA0466.4, NFE2 MA0841.2, ATF3 MA0605.3 | 16.1 to 17.1 bits |
+| low | HNF1A MA1991.2, EGR1 MA0162.5, GABPA MA0062.4 | 11.3 to 11.7 bits |
+| vlow | the low motifs, flattened to 8 bits | 8 bits |
 
-## Sessions 11 and 12: what to run
+Two generators produce every condition:
 
-Everything below is deterministic: a job gives the same result on any machine and any
-number of workers, and a grid that is stopped can be restarted with the same command.
+- **zoops** matches EM's model: uniform background, at most one site per sequence, forward strand.
+- **realistic** breaks it: an order-1 Markov background with human base composition
+  (A/T 0.295, C/G 0.205) and CpG depleted (C→G at a quarter of its rate), 1 + Binomial(2, 0.25)
+  sites per carrier, either strand, no overlaps.
 
-**1. Main grid (both laptops; about 25 CPU-hours on the cloud machine, so roughly 2 to 3 hours on two 4-core laptops).**
-Use LPT so the long N = 2,000 jobs start first.
+That gives 2 × 4 × 3 × 3 = 72 conditions with 10 replicate datasets each (720 datasets).
+Each dataset's seed is a SHA-256 hash of its name, so any machine rebuilds the same data.
+
+### 2.2 Real data (ENCODE)
+
+Jerico's `scripts/fetch_encode.py` downloads, for five proteins, the optimal IDR-thresholded
+peaks of one K562 ChIP-seq experiment from the ENCODE REST API. It sorts peaks by signal, drops
+peaks closer than 100 bp to a stronger one (so no DNA appears in both training and test), and
+fetches 100 bp around each summit (hg38) from the UCSC API. Each protein gets 1,000 training
+and 200 test sequences.
+
+| Protein | Experiment | Peak file | Usable peaks | JASPAR motif |
+| --- | --- | --- | --- | --- |
+| CTCF | ENCSR000AKO | ENCFF519CXF | 49,749 | MA0139.2 (width 15) |
+| CEBPB | ENCSR000BRQ | ENCFF813LOW | 25,426 | MA0466.4 |
+| EGR1 | ENCSR000BNE | ENCFF561OGS | 37,954 | MA0162.5 |
+| GABPA | ENCSR000BLO | ENCFF124HAC | 15,812 | MA0062.4 |
+| ATF3 | ENCSR000BNU | ENCFF467WOR | 7,873 | MA0605.3 |
+
+A real dataset is a random subset of N ∈ {50, 100, 500} training peaks, 10 subsets per
+protein and N (150 datasets). We checked that every sequence is unique and that training and
+test sets share none.
+
+## 3. Methods
+
+All three methods get the motif width, search both strands and see the same information. The
+CNN learns from dinucleotide-shuffled negatives, which keep each sequence's dinucleotide
+frequencies. EM and Gibbs sampling get the same information from an order-1 background that
+they estimate from their input.
+
+**EM** (`motifbench/em.py`) fits the ZOOPS model (zero or one occurrence per sequence). It
+screens 50 candidate starts, runs EM from the best, and then tries shifting the motif by a few
+positions, because EM can converge on a motif shifted off its true start. For each location it
+adds the posteriors of both strands, so it does not split a palindromic site such as CEBPB's
+between them.
+
+**Gibbs sampling** (`motifbench/gibbs.py`) samples one site per sequence at a time from the
+current PWM for 300 sweeps (75 burn-in) and tries a phase shift every 3 sweeps. It keeps the
+counts up to date as sites move, which made it 4.7 times faster than our first version.
+
+**CNN** (`motifbench/cnn.py`, PyTorch) has one convolution layer with 16 filters, a global
+max-pool and one output. It scans both strands with the same filters. Training uses Adam
+(learning rate 0.01), batches of 64 and early stopping on 20% held-out data (patience 15,
+up to 100 epochs). We read the PWM from the filter whose activations best separate the
+classes: we stack the windows where that filter fires, trim the result to the motif width by
+information content, and call a site where the activation beats the 95th percentile of the
+negatives. A second readout merges similar strong filters.
+
+**Tuning.** Each method got 8 configurations, scored on 32 tuning datasets with their own
+seeds (768 jobs). We kept the configuration with the highest mean similarity.
+
+| Method | Configurations tried | Chosen | Tuning similarity |
+| --- | --- | --- | --- |
+| EM | starts screened 5, 20, 50, 100 × pseudocount 0.1, 0.25 | 50 starts, 0.25 | 0.92 |
+| Gibbs | sweeps 100, 300 × pseudocount 0.1, 0.25 × shift every 3, 5 | 300 sweeps, 0.1, 3 | 0.98 |
+| CNN | filter width 10, 20 × learning rate 0.001, 0.01 × early stopping or 60 fixed epochs | width 10, 0.01, early stopping | 0.61 |
+
+The CNN's original settings won. Tuning did not close its gap.
+
+## 4. Experiments and statistics
+
+**Grids.** The main grid ran every method twice (two seeds) on each synthetic dataset: 720 × 3 × 2
+= 4,320 jobs. The ENCODE grid ran 150 × 3 × 2 = 900 jobs. The CNN's filter width counts as a
+minimum, so CTCF's 15-wide motif gets 15-wide filters.
+
+**Outcomes.**
+
+- *Similarity*: the column-correlation score between the found and the true PWM, best over
+  offsets and both strands, divided by the wider width (1 = identical).
+- *Recovered*: similarity ≥ 0.8.
+- *Site F1 (aligned)*: precision and recall of predicted site starts within 2 bp, after shifting
+  the predictions by the offset the similarity score found.
+- *AUROC* (ENCODE only): we score each of the 200 test peaks and a dinucleotide shuffle of each by
+  the motif's best window. AUROC is the chance that a real peak outscores a shuffle.
+- *Cost*: data needed (smallest N that reaches 50% and 80% recovery), CPU time per job and the
+  tuning budget (equal by design).
+
+**Statistics** (`scripts/analyze.py`). The dataset is the unit; we average a method's two seeds.
+We report means with bootstrap 95% CIs and recovery rates with Wilson CIs. We compare methods with
+paired Wilcoxon tests and Holm correction, per condition and pooled over all datasets and per
+factor level, plus a Friedman test with Kendall's W.
+
+## 5. Results
+
+### 5.1 Synthetic data: the classical methods win in every condition group
+
+![Main grid](docs/figures/fig_main_grid.png)
+
+*Figure 1. Mean similarity (top, bootstrap 95% CI) and recovery rate (bottom, Wilson 95% CI)
+against N, on the matched (zoops) and realistic generators. Each point averages 90 datasets
+(3 strengths × 3 shares × 10 replicates).*
+
+| Recovery rate | N = 50 | 100 | 500 | 2,000 |
+| --- | --- | --- | --- | --- |
+| Realistic: EM | 0.37 | 0.53 | 0.83 | 0.97 |
+| Realistic: Gibbs | 0.49 | 0.63 | 0.83 | 0.94 |
+| Realistic: CNN | 0.04 | 0.14 | 0.36 | 0.68 |
+| Zoops: EM | 0.21 | 0.31 | 0.66 | 0.86 |
+| Zoops: Gibbs | 0.29 | 0.34 | 0.69 | 0.87 |
+| Zoops: CNN | 0.02 | 0.02 | 0.29 | 0.54 |
+
+Over all 720 datasets the mean similarity was EM 0.759, Gibbs 0.781 and CNN 0.521, and the
+recovery rate 0.59, 0.64 and 0.26. Aligned site F1 followed: 0.49, 0.53 and 0.28.
+
+| Pooled paired difference (720 datasets) | Mean | 95% CI | First method better on | Holm p |
+| --- | --- | --- | --- | --- |
+| CNN − EM | −0.238 | −0.255 to −0.222 | 12.8% | 2.7e−92 |
+| CNN − Gibbs | −0.260 | −0.279 to −0.242 | 12.1% | 8.5e−95 |
+| EM − Gibbs | −0.022 | −0.034 to −0.009 | 54.0% | 1.0 |
+
+The Friedman test agrees (χ² = 611.7, p = 1.5e−133, W = 0.43; mean ranks EM 1.59, Gibbs 1.66,
+CNN 2.75). The CNN's gap holds in every level of every factor (generator, strength, share and
+N; Holm p < 0.001 in each). Ten datasets per condition give too little power for a test inside
+one condition (smallest Holm p 0.42), but the CNN's CI against EM sits below zero in 61 of 72
+conditions and above it in none.
+
+EM and Gibbs sampling finish close. Gibbs scores 0.022 higher on average, while EM wins on
+more datasets (54%), so the Wilcoxon test finds no difference. Two factor levels split them:
+Gibbs sampling does better on high-information motifs (−0.044, Holm p = 0.002), and EM wins
+71% of datasets at N = 2,000 by a small margin (+0.005, Holm p = 0.0002).
+
+Breaking EM's model did not hurt the classical methods. They scored higher on the realistic
+generator than on the matched one (EM at N = 2,000: 0.97 vs 0.94), because carriers hold up to
+three sites and so give more signal. The CNN gained too and stayed behind.
+
+![Synthetic logos](docs/figures/logos_synthetic_CEBPB.png)
+
+*Figure 2. One synthetic dataset (CEBPB, N = 500, half the sequences carry it, zoops generator).
+EM and Gibbs sampling return the planted motif; the CNN's filter catches part of it, shifted.
+Figure by Jerico (`scripts/make_figures.py`).*
+
+### 5.2 Data needed
+
+Smallest N at which a method recovered the motif in at least half of the 10 datasets
+("never" = not by N = 2,000):
+
+| Generator, strength, share | EM | Gibbs | CNN |
+| --- | --- | --- | --- |
+| realistic, high, 0.5 | 50 | 50 | 100 |
+| realistic, high, 0.2 | 50 | 50 | 2,000 |
+| realistic, high, 0.1 | 500 | 100 | 2,000 |
+| realistic, low, 0.5 | 50 | 50 | 500 |
+| realistic, low, 0.2 | 100 | 100 | 2,000 |
+| realistic, low, 0.1 | 500 | 2,000 | 2,000 |
+| realistic, vlow, 0.5 | 50 | 50 | 500 |
+| realistic, vlow, 0.2 | 500 | 500 | 2,000 |
+| realistic, vlow, 0.1 | 2,000 | 2,000 | never |
+| zoops, high, 0.5 | 50 | 50 | 500 |
+| zoops, high, 0.2 | 100 | 50 | 500 |
+| zoops, high, 0.1 | 500 | 500 | never |
+| zoops, low, 0.5 | 50 | 50 | 500 |
+| zoops, low, 0.2 | 500 | 500 | 2,000 |
+| zoops, low, 0.1 | never | 2,000 | never |
+| zoops, vlow, 0.5 | 500 | 500 | 2,000 |
+| zoops, vlow, 0.2 | 2,000 | 500 | never |
+| zoops, vlow, 0.1 | never | never | never |
+
+The CNN needs 2 to 40 times the data of the better classical method, and never gets there in 5 of
+18 condition groups. `analysis/main/data_needed.csv` also lists the N for 80% recovery.
+
+### 5.3 Real ENCODE peaks: a smaller gap, same order
+
+![ENCODE](docs/figures/fig_encode.png)
+
+*Figure 3. ENCODE peaks. Left: similarity of the found motif to the protein's JASPAR motif.
+Right: AUROC of held-out peaks against shuffled peaks; the dashed line is the JASPAR motifs'
+own mean AUROC (0.901). Points average 50 datasets (5 proteins × 10 subsets), bootstrap 95% CIs.*
+
+| | Similarity, N = 50 / 100 / 500 | AUROC, N = 50 / 100 / 500 |
+| --- | --- | --- |
+| EM | 0.801 / 0.819 / 0.846 | 0.907 / 0.926 / 0.933 |
+| Gibbs | 0.792 / 0.804 / 0.848 | 0.898 / 0.915 / 0.935 |
+| CNN | 0.643 / 0.756 / 0.810 | 0.791 / 0.883 / 0.926 |
+
+From N = 100 on, the motifs EM and Gibbs sampling find separate peaks from shuffles better than
+the JASPAR motifs do (0.901). The JASPAR motifs come from other experiments, and our motifs fit
+these peaks.
+
+| Pooled paired difference (150 datasets) | Mean | 95% CI | First method better on | Holm p |
+| --- | --- | --- | --- | --- |
+| CNN − EM | −0.085 | −0.109 to −0.063 | 17.3% | 2.7e−12 |
+| CNN − Gibbs | −0.078 | −0.102 to −0.056 | 18.0% | 1.8e−11 |
+| EM − Gibbs | +0.007 | −0.009 to +0.024 | 62.7% | 0.009 |
+
+Friedman: χ² = 99.2, p = 2.9e−22, W = 0.33; mean ranks EM 1.55, Gibbs 1.81, CNN 2.65.
+
+| Similarity by protein | EM | Gibbs | CNN |
+| --- | --- | --- | --- |
+| CTCF | 0.977 | 0.968 | 0.872 |
+| EGR1 | 0.860 | 0.915 | 0.760 |
+| GABPA | 0.838 | 0.837 | 0.753 |
+| CEBPB | 0.806 | 0.792 | 0.775 |
+| ATF3 | 0.629 | 0.564 | 0.523 |
+
+The CNN lost on CTCF, EGR1 and GABPA on 90 to 100% of datasets. On CEBPB we found no
+difference (Holm p = 1). ATF3 was hard for all three: its experiment had the fewest peaks
+(7,873), and the JASPAR motif itself reached an AUROC of 0.711 on these peaks. EM beat Gibbs
+sampling on ATF3 (93% of datasets, Holm p = 5e−5).
+
+![ENCODE logos](docs/figures/logos_encode_CTCF.png)
+
+*Figure 4. CTCF, 500 peaks. All three methods find the motif (similarity 0.99); EM and Gibbs
+sampling report it on the other strand. Figure by Jerico.*
+
+### 5.4 Why the CNN falls behind: three checks
+
+- **The readout is not the cause.** Merging similar filters changed similarity by +0.0004 on
+  average (range −0.022 to +0.015 over 72 conditions; CI covers zero in 64). On ENCODE: 0.739
+  merged vs 0.737 single.
+- **Wider filters did not help on average.** Filters twice the motif width rescued single
+  datasets in tuning but lost over all 32 tuning datasets.
+- **Early stopping fires almost every time**: in 98.6%, 99.7%, 100% and 100% of CNN runs at
+  N = 50, 100, 500 and 2,000. The tuned CNN stops after the validation loss stalls, and with few
+  carriers the validation set holds a handful of them. Fixed-epoch training lost in tuning.
+
+The CNN solves a classification task and the motif comes out on the side. With few carriers,
+the network can separate the classes with a fragment of the motif, and the readout returns that
+fragment (Figure 2).
+
+### 5.5 Cost
+
+Mean CPU time per job, in seconds, on the laptops with 12 jobs running at once:
+
+| Synthetic, N | 50 | 100 | 500 | 2,000 |
+| --- | --- | --- | --- | --- |
+| EM | 4.2 | 15.6 | 128.6 | 540.2 |
+| Gibbs | 3.7 | 8.4 | 62.5 | 370.7 |
+| CNN | 1.2 | 2.2 | 9.4 | 36.4 |
+
+On ENCODE (100 bp sequences, N = 500) a job took EM 9.9 s, Gibbs 14.2 s and CNN 1.8 s. The
+CNN runs 10 to 15 times faster at the largest N. It pays for that speed with data: where it
+reaches the classical methods' quality at all, it needs far more sequences.
+
+## 6. Distributed job runner
+
+The main grid holds 4,320 jobs, and EM jobs at N = 2,000 took 280 to 1,450 s each. We wrote
+`runner/` to spread them over both laptops.
+
+### 6.1 Design
+
+- **Coordinator and workers** talk over TCP in JSON lines. A worker asks for a job, runs it and
+  sends the result. `python -m runner workers -n 8` starts eight worker processes.
+- **Leases and heartbeats.** A worker sends a heartbeat every 2 s while it runs a job. After 3
+  missed heartbeats the coordinator puts the job back at the front of the queue. After 3 failed
+  attempts it writes the job to `failed/` and goes on.
+- **Exactly once.** The first result for a job wins; the coordinator discards a late duplicate.
+  It writes each result to a temp file and renames it, so a crash never leaves half a file.
+- **Write-ahead log.** The coordinator logs each assignment and result before acting on it. A
+  restarted coordinator replays the log, puts jobs that were running first in the queue, and
+  workers reconnect by themselves.
+- **LPT scheduling.** A run-time model fitted on the pilot run (`data/runtime_model.json`)
+  predicts each job's time, and the coordinator hands out the longest jobs first.
+- **Determinism.** Every seed comes from a hash of the job ID, so a job gives the same result on
+  any worker. `python -m runner compare` checks two result folders.
+
+### 6.2 Experiments
+
+`scripts/ds_experiments.py` ran on each laptop with the 48-job `bench` grid.
+
+![Distributed](docs/figures/fig_distributed.png)
+
+*Figure 5. (a) Speedup over one worker, with Amdahl fits. (b) Wall time for the same 48 jobs with
+4 workers, in FIFO and LPT order, and with 2 workers on each laptop over campus Wi-Fi. One run per
+bar.*
+
+| | Brian's laptop (20 logical CPUs) | Jerico's laptop (24 logical CPUs) |
+| --- | --- | --- |
+| Wall time, 1 / 2 / 4 workers | 604 / 321 / 199 s | 379 / 240 / 171 s |
+| Speedup at 2 / 4 workers | 1.88 / 3.04 | 1.58 / 2.22 |
+| Amdahl parallel fraction | 0.90 | 0.73 |
+| 4 workers, FIFO → LPT (measured) | 196 → 187 s | 169 → 144 s |
+| 4 workers, FIFO / LPT (simulated from job times) | 177 / 163 s | 116 / 96 s |
+| Lower bound (total work / 4 or longest job) | 150 s | 94 s |
+| Crash test | identical results | identical results |
+
+- **Speedup.** Jerico's laptop starts faster but scales worse. Its jobs slowed down under load
+  (measured time 1.46 times the simulated time, against 1.1 on Brian's), which matches a CPU
+  that boosts one core and lowers its clock when all cores work.
+- **Scheduling.** LPT saved 5% on Brian's laptop and 15% on Jerico's. Graham's bound for LPT is
+  4/3 − 1/(3p) = 1.25 times the optimum at p = 4; both simulated LPT times sit within 1.09 of
+  the lower bound.
+- **Crash test.** We killed the coordinator after 20 of 48 jobs. The restarted coordinator
+  printed "recovered from write-ahead log: 20 done, 0 failed, 2 were running and go first",
+  finished the grid, and the results matched the one-worker run on both laptops.
+- **Baselines.** Python's `multiprocessing` and Dask with 4 processes took 195 and 193 s on
+  Brian's laptop (runner, same session: 203 s FIFO, 189 s LPT) and 174 and 182 s on Jerico's.
+  All gave identical results. Our runner costs no speed against them and adds fault tolerance
+  across machines.
+- **Two laptops.** With two workers on each laptop over campus Wi-Fi, the runner finished the
+  48 jobs in 152.9 s, 3.95 times faster than one worker on Brian's laptop. Wi-Fi cost little:
+  each message is small and each job takes seconds to minutes.
+
+The main grid ran on Brian's laptop with 12 workers in 9.9 hours of wall time (118 CPU-hours), with no requeued or failed jobs.
+
+## 7. Response to the methodology review
+
+`docs/review_response.md` maps each review point to the change it caused. In short:
+
+| Review point | What we did |
+| --- | --- |
+| The generator is EM's own model | Added the realistic generator (Markov background, both strands, 1 to 3 sites) and made ENCODE the primary evidence |
+| The CNN is untuned | Equal tuning budget, 8 configurations per method |
+| The single-filter readout may be the bottleneck | Added the merged readout and wider filters; neither helped (5.4) |
+| Early stopping is unstable at small N | Fixed-epoch training in the tuning space; early stopping recorded per run |
+| Ceiling effect; Friedman will fail | Harder levels (N = 50, 10% carriers, 8-bit motifs), recovery rate and data needed as outcomes, paired tests per condition and pooled |
+| The CNN sees shuffles, EM and Gibbs do not | EM and Gibbs estimate an order-1 background, which carries the same dinucleotide information |
+| Parallelism tested on a 2-core VM | Speedup, scheduling, crash and baseline experiments on both laptops, plus the two-laptop run |
+
+## 8. Limitations
+
+- We gave every method the true motif width. Choosing the width is a separate problem.
+- We tested one CNN design: one layer, single motif. Deeper networks and attribution methods
+  (DeepLIFT, TF-MoDISco) may extract motifs better. Our claim covers this class of small CNN
+  under an equal tuning budget.
+- We tuned the CNN on N = 100 and 500; its N = 2,000 results extrapolate the tuning.
+- Each condition has 10 datasets, too few for tests inside one condition. We rely on the pooled tests.
+- ENCODE covers five proteins in one cell line, with 100 bp windows. JASPAR motifs serve as the
+  reference, and they come from other experiments.
+- Run times come from laptops running 12 jobs at once, so they compare methods, not absolute speeds.
+- The DS experiments ran once per setting, and the two-laptop run compares machines of different speed.
+- The runner has no authentication. Run it on a trusted network and do not forward its port.
+
+## 9. Who did what
+
+| Part | Brian | Jerico |
+| --- | --- | --- |
+| Synthetic data and metrics | Generators, similarity and site metrics | |
+| Methods | EM, Gibbs sampling, CNN, tuning | |
+| Real data | ENCODE job hook in the runner | `fetch_encode.py` (ENCODE and UCSC download), `realdata.py` (AUROC scoring), `test_realdata.py` |
+| Runs | Main grid (coordinator), DS experiments on his laptop, two-laptop run | Workers for the main grid, ENCODE grid, DS experiments on his laptop |
+| Runner | Coordinator, workers, leases, write-ahead log, LPT | |
+| Analysis | `analyze.py`, pooled tests, report figures 1, 3 and 5 | `collect_results.py`, `make_figures.py`, `plots.py`, logo figures 2 and 4 |
+
+The git history shows each person's commits.
+
+## 10. Reproducing the results
 
 ```bash
-# Laptop A: coordinator plus workers
+python -m pip install -r requirements.txt      # numpy, scipy, torch, pytest; dask for the baselines
+python -m pytest -q                            # 52 tests, about 2 minutes
+python scripts/demo.py                         # live demo: one dataset, three methods
+```
+
+The JASPAR matrices sit in `data/profiles.json` and the ENCODE sequences in `data/encode/`, so
+the grids need no internet. `python scripts/fetch_encode.py` downloads the ENCODE data again.
+
+**Run a grid on two laptops** (same network):
+
+```bash
+# Laptop A
 python -m runner coordinator --grid main --results results/main --port 5555 --schedule lpt
-python -m runner workers -n 4 --host 127.0.0.1 --port 5555      # second terminal; -n = cores
-# Laptop B (same Wi-Fi; laptop A's IP from ipconfig)
+python -m runner workers -n 4 --host 127.0.0.1 --port 5555
+# Laptop B (laptop A's IP address from ipconfig)
 python -m runner workers -n 4 --host <laptop A IP> --port 5555
 ```
 
-On Windows, allow Python through the firewall when it asks (private networks), or laptop B
-cannot connect. If laptop A crashes or is closed, start the same coordinator command again: it replays
-`results/main/coordinator.wal`, and the workers reconnect within a minute.
+Grids: `main` (4,320 jobs), `encode` (900), `tune` (768), `pilot2` (216), `bench` (48), `tiny`
+(8, for tests). `python -m runner local --grid tiny --workers 2 --results results/tiny` runs one
+on a single machine. A stopped grid resumes with the same command.
 
-**2. Real data (Jerico).** After writing `scripts/fetch_encode.py` and `motifbench/realdata.py` (spec in `docs/jerico_tasks.md`), on a laptop with internet:
-
-```bash
-python scripts/fetch_encode.py              # writes data/encode/*.json
-git add data/encode && git commit -m "Add ENCODE peak sequences" && git push
-python -m runner local --grid encode --workers 4 --results results/encode --schedule lpt
-```
-
-**3. Distributed-systems experiments (each laptop, about 20 minutes).**
-
-```bash
-python -m pip install "dask[distributed]"
-python scripts/ds_experiments.py --out results/ds_<name>
-```
-
-Then one two-machine run of the `bench` grid (coordinator on A, two workers on each laptop) and
-note its wall time next to the one-laptop numbers.
-
-**4. Statistics.**
+**Analyse and plot:**
 
 ```bash
 python scripts/analyze.py results/main --out analysis/main
-python scripts/analyze.py results/encode --out analysis/encode
+python scripts/analyze.py results/encode_v2 --out analysis/encode
+python scripts/collect_results.py results/main results/main.csv
+python scripts/make_figures.py results/main.csv
+python scripts/ds_experiments.py --out results/ds_<name>
 ```
 
-Commit the result folders as zip files rather than thousands of small files. `results/` is in `.gitignore`, so add them with `git add -f results/main.zip`.
+Our raw results sit in `results/*.zip` and the analysis tables in `analysis/`.
 
-## Who does what next
+## 11. Repository layout
 
-| Session | Brian | Jerico |
-| --- | --- | --- |
-| 11 | Start the main grid (coordinator on his laptop); check the first results | Write `fetch_encode.py` and `realdata.py` and download the data; join the main grid as workers; update `collect_results.py` and `make_figures.py` (all in `docs/jerico_tasks.md`) |
-| 12 | `analyze.py` on both grids; DS experiments on his laptop | ENCODE grid; DS experiments on his laptop; figures for the report |
-
-Details of Jerico's tasks: `docs/jerico_tasks.md`.
+```
+motifbench/   alphabet, profiles, generator, background, shuffle, metrics, em, gibbs, cnn,
+              realdata, plots, api
+runner/       protocol, grid, tasks, coordinator, wal, scheduling, worker, local, compare, CLI
+scripts/      demo, fetch_encode, choose_tuned, fit_runtime_model, analyze, ds_experiments,
+              collect_results, make_figures, check_determinism, build_profiles
+data/         profiles.json (JASPAR 2024), encode/ (peak sequences), tuned_settings.json,
+              runtime_model.json
+analysis/     main/ and encode/: summary, paired and pooled tests, data needed, readout
+results/      main.zip, encode.zip, tune.zip, pilot2.zip, ds_brian/, ds_jerico/, ds_two_laptops.txt
+docs/         review_response.md, figures/
+tests/        pytest suite
+```
